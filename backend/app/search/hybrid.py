@@ -28,7 +28,13 @@ RRF_K = 60
 FUSION_DEPTH = 50  # how many results each search contributes to the hybrid merge
 CANDIDATES_PER_RESULT = 20  # numCandidates = 20 x limit, the usual starting point for ANN search
 SEARCHABLE = [Status.RESOLVED.value, Status.CLOSED.value]
-TEXT_FIELDS = ["short_description", "description", "configuration_item"]
+TEXT_FIELDS = [
+    "short_description",
+    "description",
+    "configuration_item",
+    "resolution_notes",
+    "work_notes.body",
+]
 
 # Fields a hit needs. Never the embedding (1,500 to 8,000 bytes each) or the hidden labels.
 HIT_FIELDS = {
