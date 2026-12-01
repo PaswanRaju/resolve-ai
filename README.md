@@ -196,11 +196,11 @@ New tickets are embedded in the background. `make seed` embeds the synthetic tic
 
 | Mode | Hit@1 | Hit@5 | Precision@5 | MRR@10 | p50 latency (CI) |
 | --- | --- | --- | --- | --- | --- |
-| hybrid | 64.0% | 83.5% | 60.8% | 0.718 | 22 ms |
-| vector | 62.0% | 87.5% | 54.9% | 0.726 | 14 ms |
-| keyword | 55.5% | 65.0% | 56.5% | 0.608 | 3 ms |
+| hybrid | 64.5% | 83.0% | 60.9% | 0.720 | 58 ms |
+| vector | 62.5% | 87.5% | 55.5% | 0.729 | 21 ms |
+| keyword | 55.5% | 65.0% | 56.5% | 0.608 | 4 ms |
 
-Hit@k: a correct ticket is in the top k. Precision@5: share of the top 5 that are correct. MRR: average of 1 / rank of the first correct result. Hybrid is the default because its top 5 are the most precise, which matters most for the AI agent in step 5; vector alone finds a correct ticket somewhere in the top 5 slightly more often. Step 8 revisits this on paraphrased data.
+Vector search is approximate (HNSW), so the numbers move by about a point between runs, and latency depends on the CI machine (hybrid has been 22 to 58 ms). Hit@k: a correct ticket is in the top k. Precision@5: share of the top 5 that are correct. MRR: average of 1 / rank of the first correct result. Hybrid is the default because its top 5 are the most precise, which matters most for the AI agent in step 5; vector alone finds a correct ticket somewhere in the top 5 slightly more often. Step 8 revisits this on paraphrased data.
 
 ## License
 
