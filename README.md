@@ -63,11 +63,15 @@ resolve-ai/
 │   │   ├── db.py         MongoDB and Redis connections
 │   │   ├── dependencies.py  Per-request dependencies (e.g. the ticket repository)
 │   │   ├── models/       Pydantic models (Ticket, WorkNote, ...)
+│   │   ├── ai/           Model interfaces: LLM and Embedder (local, Bedrock, fake)
 │   │   ├── repositories/ All MongoDB queries, one class per collection
-│   │   └── routers/      API routes (health, tickets; later the agent)
+│   │   ├── routers/      API routes (health, tickets, search; later the agent)
+│   │   └── search/       Search indexes, hybrid search (vector + BM25 + RRF), embedding jobs
+│   ├── scripts/          reembed (backfill embeddings), eval_retrieval (search quality)
+│   ├── seed/             Synthetic ticket generator and loader
 │   └── tests/            pytest suite (runs against a real MongoDB)
 ├── frontend/             Next.js app
-│   ├── app/              Pages (App Router): /tickets, /tickets/new, /tickets/[number]
+│   ├── app/              Pages (App Router): /tickets, /tickets/new, /tickets/[number], /search
 │   └── lib/api.ts        Typed client for the backend (server-side only)
 ├── docker-compose.yml    Local stack: frontend, backend, mongo, redis
 ├── .env.example          Environment variables template
@@ -86,7 +90,9 @@ Interactive docs at http://localhost:8000/docs once the backend is running.
 | `PATCH` | `/tickets/{number}` | Change status, priority, assignment group, etc. Only the fields sent are changed |
 | `POST` | `/tickets/{number}/work-notes` | Add a work note |
 | `POST` | `/tickets/{number}/resolve` | Resolve with resolution notes (at least 10 characters) |
-| `GET` | `/health`, `/health/ready` | Liveness, and readiness (MongoDB + Redis reachable) |
+| `GET` | `/tickets/{number}/similar` | The most similar resolved tickets. `k` (default 5), `mode`: `hybrid`, `vector` or `keyword` |
+| `POST` | `/search` | Free-text search over resolved tickets: `{"q": "GP keeps kicking me out", "k": 10, "mode": "hybrid"}` |
+| `GET` | `/health`, `/health/ready` | Liveness, and readiness (MongoDB + Redis reachable, search indexes built) |
 
 Rules: closed tickets are read-only (`409`), a ticket can only be resolved through `/resolve` so it always has resolution notes, and resolving twice returns `409`.
 
@@ -139,7 +145,7 @@ npm run dev
 - [x] **1. Skeleton:** monorepo, Docker Compose, health checks, ticket models, CI
 - [x] **2. Ticket CRUD:** create, list, update and resolve tickets, with work notes
 - [x] **3. Synthetic data:** 2,000 realistic resolved IT tickets with hidden ground-truth labels, plus a held-out test set
-- [ ] **4. Similar-ticket search:** embeddings plus keyword (hybrid) search in Atlas Vector Search
+- [x] **4. Similar-ticket search:** embeddings plus keyword (hybrid) search in Atlas Vector Search
 - [ ] **5. AI agent:** "Ask AI" endpoint and UI with cited fixes
 - [ ] **6. Production basics:** Redis caching, rate limits, auth, background worker, feedback loop
 - [ ] **7. Deploy:** AWS ECS with a GitHub Actions pipeline (test, build and push image, redeploy)
@@ -167,6 +173,34 @@ make queries         # regenerate the held-out test set
 The output is deterministic: the same `SEED` always gives the same tickets.
 
 **Optional pass 2: paraphrase.** Template text is repetitive, which makes keyword search look better than it really is. `python -m seed.paraphrase data/tickets.jsonl data/tickets.paraphrased.jsonl` (from `backend/`) rewrites each ticket's text with a local LLM through [Ollama](https://ollama.com) (`ollama pull qwen2.5:7b`), keeping the facts and labels. Load the result with `python -m seed.load data/tickets.paraphrased.jsonl --replace`.
+
+## Similar-ticket search
+
+Every ticket gets an **embedding** of its problem text (short description, description, category, configuration item), stored on the ticket document. Two MongoDB Atlas indexes sit on the `tickets` collection, both created from code at startup:
+
+- **Vector Search** on the embedding (cosine similarity): finds tickets that *mean* the same thing, like "GP keeps kicking me out" and "VPN disconnects".
+- **Atlas Search** (BM25, English stemming) on the ticket text, work notes and resolution: finds exact words, like the error code `0x80070005`.
+
+**Hybrid** mode runs both (top 50 each) and merges them with [Reciprocal Rank Fusion](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf): each ticket scores `1 / (60 + rank)` in each list, and the scores are added. Only resolved or closed tickets are searched.
+
+| Embedding model | Where | Dimensions |
+| --- | --- | --- |
+| `BAAI/bge-small-en-v1.5` via [fastembed](https://github.com/qdrant/fastembed) (ONNX, CPU) | local and CI (default), free, offline | 384 |
+| Amazon Titan Text Embeddings V2 | AWS Bedrock (`EMBEDDING_PROVIDER=bedrock`) | 1,024 |
+
+New tickets are embedded in the background. `make seed` embeds the synthetic tickets; `make embed` backfills anything missing, and `make embed ALL=1` re-embeds everything after switching models.
+
+### Search quality
+
+`make eval` runs the 200 held-out queries through each mode. A result counts as correct when the past ticket has the same root cause. CI runs this on every pull request and shows the table in the job summary. Current results (2,000 tickets, `bge-small-en-v1.5`):
+
+| Mode | Hit@1 | Hit@5 | Precision@5 | MRR@10 | p50 latency (CI) |
+| --- | --- | --- | --- | --- | --- |
+| hybrid | 64.0% | 83.5% | 60.8% | 0.718 | 22 ms |
+| vector | 62.0% | 87.5% | 54.9% | 0.726 | 14 ms |
+| keyword | 55.5% | 65.0% | 56.5% | 0.608 | 3 ms |
+
+Hit@k: a correct ticket is in the top k. Precision@5: share of the top 5 that are correct. MRR: average of 1 / rank of the first correct result. Hybrid is the default because its top 5 are the most precise, which matters most for the AI agent in step 5; vector alone finds a correct ticket somewhere in the top 5 slightly more often. Step 8 revisits this on paraphrased data.
 
 ## License
 
