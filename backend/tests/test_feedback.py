@@ -12,12 +12,19 @@ from app.main import app
 from tests.conftest import auth_headers, flush_redis
 
 
+class PaidFakeLLM(FakeLLM):
+    """FakeLLM costs $0 (like a local model). This one is priced like a real model, so the
+    budget and cost numbers have something to add up."""
+
+    model_id = "paid-test-model"
+
+
 @pytest.fixture
 def ask(search_client, monkeypatch):
     client, numbers = search_client
     monkeypatch.setattr(get_settings(), "ask_min_similarity", 0.5)
     flush_redis()
-    llm = FakeLLM(fake_answer)
+    llm = PaidFakeLLM(fake_answer)
     app.dependency_overrides[get_llm] = lambda: llm
     yield client, numbers, llm
     app.dependency_overrides.pop(get_llm, None)
