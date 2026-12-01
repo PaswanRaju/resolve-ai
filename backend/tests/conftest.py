@@ -6,7 +6,12 @@ service container in CI). Each test gets an empty test database.
 
 import os
 
-os.environ.setdefault("MONGO_DB", "resolve_ai_test")  # must be set before the app is imported
+# These must be set before the app is imported.
+os.environ.setdefault("MONGO_DB", "resolve_ai_test")
+os.environ.setdefault("EMBEDDING_PROVIDER", "fake")  # no model download in tests
+# Building search indexes takes seconds and every test drops the database, so only the search
+# tests build them, once per module (see test_search.py).
+os.environ.setdefault("CREATE_SEARCH_INDEXES", "false")
 
 import pytest
 from fastapi.testclient import TestClient

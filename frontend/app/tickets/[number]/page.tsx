@@ -1,8 +1,18 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 
-import { api, ApiError, formatDate, label, PRIORITIES, STATUSES, type Ticket } from "@/lib/api";
+import {
+  api,
+  ApiError,
+  formatDate,
+  label,
+  PRIORITIES,
+  type SearchResults,
+  STATUSES,
+  type Ticket,
+} from "@/lib/api";
 
+import { SearchHits } from "../../components/SearchHits";
 import { addWorkNote, resolveTicket, updateTicket } from "../actions";
 
 export const dynamic = "force-dynamic";
@@ -18,9 +28,19 @@ async function loadTicket(number: string): Promise<Ticket> {
   }
 }
 
+// Similar tickets are a helper: if search is down, the ticket page still works.
+async function loadSimilar(number: string): Promise<SearchResults | null> {
+  try {
+    return await api<SearchResults>(`/tickets/${number}/similar?k=5`);
+  } catch {
+    return null;
+  }
+}
+
 export default async function TicketPage({ params }: Props) {
   const { number } = await params;
-  const t = await loadTicket(number);
+  // Both requests run at the same time.
+  const [t, similar] = await Promise.all([loadTicket(number), loadSimilar(number)]);
   const closed = t.status === "closed";
   const resolved = t.status === "resolved";
 
@@ -62,6 +82,17 @@ export default async function TicketPage({ params }: Props) {
           </p>
         </section>
       )}
+
+      <section className="card">
+        <h2>Similar resolved tickets</h2>
+        {similar === null ? (
+          <p className="muted">Similar-ticket search is unavailable right now.</p>
+        ) : similar.hits.length === 0 ? (
+          <p className="muted">No similar resolved tickets yet.</p>
+        ) : (
+          <SearchHits hits={similar.hits} />
+        )}
+      </section>
 
       {!closed && (
         <section className="card">
