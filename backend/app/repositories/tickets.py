@@ -102,6 +102,15 @@ class TicketRepository:
         }
         return [docs[n] for n in numbers if n in docs]
 
+    async def recent(self, category: str, since: datetime, limit: int = 10) -> list[Ticket]:
+        """Tickets opened since `since` whose category or subcategory matches, newest first."""
+        query = {
+            "created_at": {"$gte": since},
+            "$or": [{"category": category}, {"subcategory": category}],
+        }
+        cursor = self.tickets.find(query, PUBLIC_FIELDS).sort("created_at", DESCENDING).limit(limit)
+        return [Ticket(**doc) async for doc in cursor]
+
     async def get_problem(self, number: str) -> dict[str, Any] | None:
         """The problem fields of a ticket, plus its stored embedding and model if it has one."""
         fields = {"_id": 0, "number": 1, "embedding": 1, "embedding_model": 1}

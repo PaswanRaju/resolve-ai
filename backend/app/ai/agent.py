@@ -1,35 +1,55 @@
-"""Ask AI, version 1: a fixed retrieval-augmented generation (RAG) pipeline.
+"""Ask AI: suggest a fix for a ticket, citing similar resolved tickets.
 
+Two modes, measured against each other in step 8:
+
+pipeline (step 5): a fixed retrieval-augmented generation (RAG) pipeline.
     ticket ─▶ hybrid search (top 5 resolved tickets) ─▶ prompt ─▶ one model call
            ─▶ JSON answer ─▶ citation check ─▶ stored in ai_suggestions ─▶ API
 
-Why a fixed pipeline first: it's predictable, cheap (one model call), easy to test and easy to
-explain. A small agent loop, where the model can search again with a better query, comes next
-and will be measured against this pipeline in step 8.
+agent (step 5b): the same start, but the model may also call three read-only tools
+(search_tickets, get_ticket, list_recent_incidents, see tools.py) before answering, at most
+4 tool calls in total. It helps when the ticket's own words are vague and the first search
+misses: the model can search again for the error message it spots.
 
-The pieces that don't touch the database (`build_prompt`, `suggest`) are separate from the one
-that does (`ask_ai`), so they can be unit tested without MongoDB.
+Both end in the same citation check, "no good match" rule and storage. The pieces that don't
+touch the database (`build_prompt`, `suggest`, `agent_suggest`) are separate from the one that
+does (`ask_ai`), so they can be unit tested without MongoDB.
 """
 
 import json
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Protocol
 
 from pydantic import ValidationError
 
 from app.ai.citations import check_citations
 from app.ai.embeddings import Embedder
-from app.ai.llm import LLM, LLMError, LLMReply
+from app.ai.llm import (
+    LLM,
+    AgentTurn,
+    Conversation,
+    LLMError,
+    LLMReply,
+    ToolCall,
+    ToolResult,
+    ToolResults,
+    UserMessage,
+)
 from app.ai.schemas import (
     ANSWER_SCHEMA,
     AIAnswer,
+    AskMode,
     Source,
     Suggestion,
     Timings,
+    ToolCallLog,
     Usage,
 )
+from app.ai.tools import RESOLVED, TOOLS, Seen, Toolbox
 from app.config import Settings
 from app.models.search import SearchHit
 from app.models.ticket import Ticket
@@ -37,8 +57,28 @@ from app.repositories.suggestions import SuggestionRepository
 from app.repositories.tickets import TicketRepository
 from app.search.hybrid import problem_text, search
 
+PROMPTS = Path(__file__).parent / "prompts"
 PROMPT_VERSION = "ask_v1"
-SYSTEM_PROMPT = (Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.md").read_text()
+SYSTEM_PROMPT = (PROMPTS / "ask_v1.md").read_text()
+# The agent gets the same instructions plus a section about its tools.
+AGENT_PROMPT_VERSION = "ask_v1+agent_v1"
+AGENT_SYSTEM_PROMPT = SYSTEM_PROMPT + "\n\n" + (PROMPTS / "agent_v1.md").read_text()
+
+# Progress events for streaming: emit("status", {...}). None means nobody is listening.
+Emit = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+async def _no_emit(event: str, data: dict[str, Any]) -> None:
+    return None
+
+
+class Tools(Protocol):
+    """What the agent loop needs from a toolbox (tools.Toolbox, or a stand-in in tests)."""
+
+    seen: Seen
+
+    async def run(self, call: ToolCall) -> ToolResult: ...
+
 
 # Keep the prompt small and predictable: the latest few work notes of each past ticket,
 # each cut to a sensible length. The resolution notes are always included in full.
@@ -84,7 +124,9 @@ def _ticket_block(ticket: Ticket, include_fix: bool) -> str:
     return _escape("\n".join(lines))
 
 
-def build_prompt(ticket: Ticket, retrieved: list[Retrieved], weak_match: bool) -> str:
+def build_prompt(
+    ticket: Ticket, retrieved: list[Retrieved], weak_match: bool, agent: bool = False
+) -> str:
     """The user message: the new ticket, then the past tickets, each inside its own tags."""
     parts = [f"<new_ticket>\n{_ticket_block(ticket, include_fix=False)}\n</new_ticket>"]
     for r in retrieved:
@@ -99,11 +141,18 @@ def build_prompt(ticket: Ticket, retrieved: list[Retrieved], weak_match: bool) -
         parts.append(
             "Note: even the closest past ticket is only a weak match. Unless one of them is "
             "clearly the same problem, treat this as no good match."
+            + (" You can search again with a better query first." if agent else "")
         )
-    parts.append(
-        "Suggest how to fix the new ticket, following your instructions. "
-        "Cite only the past ticket numbers shown above."
-    )
+    if agent:
+        parts.append(
+            "Suggest how to fix the new ticket, following your instructions. Cite only past "
+            "ticket numbers shown above or returned by your tools."
+        )
+    else:
+        parts.append(
+            "Suggest how to fix the new ticket, following your instructions. "
+            "Cite only the past ticket numbers shown above."
+        )
     return "\n\n".join(parts)
 
 
@@ -117,31 +166,38 @@ def estimate_cost(reply: LLMReply, settings: Settings) -> float:
     )
 
 
-async def suggest(
-    llm: LLM,
-    ticket: Ticket,
-    retrieved: list[Retrieved],
-    settings: Settings,
-    search_ms: int = 0,
-) -> Suggestion:
-    """Ask the model, check the answer, and package it as a Suggestion (not stored yet)."""
-    cosines = [r.hit.cosine for r in retrieved if r.hit.cosine is not None]
-    best = max(cosines) if cosines else None
-    weak = best is None or best < settings.ask_min_similarity
-
-    prompt = build_prompt(ticket, retrieved, weak)
-    started = time.perf_counter()
-    reply = await llm.complete_json(prompt, system=SYSTEM_PROMPT, schema=ANSWER_SCHEMA)
-    llm_ms = round((time.perf_counter() - started) * 1000)
-
+def _parse(text: str) -> AIAnswer:
     try:
-        answer = AIAnswer.model_validate(json.loads(reply.text))
+        return AIAnswer.model_validate(json.loads(text))
     except (json.JSONDecodeError, ValidationError) as exc:
         # Can't happen with Claude's structured outputs; can with a small local model.
         raise LLMError("The model's answer wasn't in the expected format.") from exc
 
-    numbers = {r.ticket.number for r in retrieved}
-    answer, removed = check_citations(answer, numbers, own_number=ticket.number)
+
+def _best_cosine(cosines: list[float | None]) -> float | None:
+    known = [c for c in cosines if c is not None]
+    return max(known) if known else None
+
+
+def _finish(
+    *,
+    ticket: Ticket,
+    answer: AIAnswer,
+    sources: list[Source],
+    citable: set[str],
+    mentionable: set[str],
+    best: float | None,
+    settings: Settings,
+    reply: LLMReply,
+    mode: AskMode,
+    prompt_version: str,
+    timings: Timings,
+    tool_calls: list[ToolCallLog] | None = None,
+    llm_calls: int = 1,
+) -> Suggestion:
+    """The checks both modes share: citations, the weak-match rule, and the stored record."""
+    weak = best is None or best < settings.ask_min_similarity
+    answer, removed = check_citations(answer, citable, ticket.number, mentionable)
 
     warnings = []
     if removed:
@@ -159,29 +215,218 @@ async def suggest(
         id=uuid.uuid4().hex,
         ticket_number=ticket.number,
         answer=answer,
-        sources=[
-            Source(
-                number=r.ticket.number,
-                short_description=r.ticket.short_description,
-                status=r.ticket.status,
-                cosine=r.hit.cosine,
-                rrf_score=r.hit.score,
-                cited=r.ticket.number in cited,
-            )
-            for r in retrieved
-        ],
+        sources=[s.model_copy(update={"cited": s.number in cited}) for s in sources],
         best_cosine=best,
         weak_match=weak,
         removed_citations=removed,
         warnings=warnings,
         model=reply.model,
-        prompt_version=PROMPT_VERSION,
+        prompt_version=prompt_version,
         usage=Usage(
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
             cost_usd=estimate_cost(reply, settings),
         ),
+        timings=timings,
+        mode=mode,
+        tool_calls=tool_calls or [],
+        llm_calls=llm_calls,
+    )
+
+
+def _sources(retrieved: list[Retrieved]) -> list[Source]:
+    return [
+        Source(
+            number=r.ticket.number,
+            short_description=r.ticket.short_description,
+            status=r.ticket.status,
+            cosine=r.hit.cosine,
+            rrf_score=r.hit.score,
+        )
+        for r in retrieved
+    ]
+
+
+async def suggest(
+    llm: LLM,
+    ticket: Ticket,
+    retrieved: list[Retrieved],
+    settings: Settings,
+    search_ms: int = 0,
+) -> Suggestion:
+    """Pipeline mode: one model call. Returns a checked Suggestion (not stored yet)."""
+    best = _best_cosine([r.hit.cosine for r in retrieved])
+    weak = best is None or best < settings.ask_min_similarity
+
+    prompt = build_prompt(ticket, retrieved, weak)
+    started = time.perf_counter()
+    reply = await llm.complete_json(prompt, system=SYSTEM_PROMPT, schema=ANSWER_SCHEMA)
+    llm_ms = round((time.perf_counter() - started) * 1000)
+
+    return _finish(
+        ticket=ticket,
+        answer=_parse(reply.text),
+        sources=_sources(retrieved),
+        citable={r.ticket.number for r in retrieved},
+        mentionable=set(),
+        best=best,
+        settings=settings,
+        reply=reply,
+        mode=AskMode.PIPELINE,
+        prompt_version=PROMPT_VERSION,
         timings=Timings(search_ms=search_ms, llm_ms=llm_ms, total_ms=search_ms + llm_ms),
+    )
+
+
+def _tool_summary(name: str, content: str) -> tuple[str, int | None]:
+    """A one-line description of a tool result for the progress stream, and a result count."""
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        return "error", None
+    if "error" in data:
+        return str(data["error"]), 0
+    if name == "search_tickets":
+        n = len(data["results"])
+        return f"found {n} ticket{'s' if n != 1 else ''}", n
+    if name == "get_ticket":
+        return f"read {data['number']}", 1
+    n = data["count"]
+    return f"{n} ticket{'s' if n != 1 else ''} in the last {data['days']} days", n
+
+
+async def agent_suggest(
+    llm: LLM,
+    ticket: Ticket,
+    retrieved: list[Retrieved],
+    toolbox: Tools,
+    settings: Settings,
+    search_ms: int = 0,
+    emit: Emit = _no_emit,
+) -> Suggestion:
+    """Agent mode: a tool loop with at most `agent_max_tool_calls` tool calls.
+
+    Each turn the model either asks for tools (we run them and send back the results) or gives
+    its final answer. Once the tool budget is spent, the next turn has tools switched off, so
+    the loop always ends. The worst case is max_tool_calls + 2 model calls.
+    """
+    max_calls = settings.agent_max_tool_calls
+    initial_best = _best_cosine([r.hit.cosine for r in retrieved])
+    initial_weak = initial_best is None or initial_best < settings.ask_min_similarity
+    conversation: Conversation = [
+        UserMessage(build_prompt(ticket, retrieved, initial_weak, agent=True))
+    ]
+
+    used = 0
+    log: list[ToolCallLog] = []
+    turns: list[AgentTurn] = []
+    answer: AIAnswer | None = None
+    started = time.perf_counter()
+    with llm.session():
+        while answer is None:
+            allow = used < max_calls
+            if len(turns) > max_calls + 1:
+                raise LLMError("The agent didn't finish within its turn limit.")
+            turn = await llm.tool_turn(
+                conversation,
+                system=AGENT_SYSTEM_PROMPT,
+                tools=TOOLS,
+                schema=ANSWER_SCHEMA,
+                allow_tools=allow,
+            )
+            turns.append(turn)
+            conversation.append(turn)
+
+            if not turn.tool_calls:
+                try:
+                    answer = _parse(turn.text)
+                except LLMError:
+                    if not allow:
+                        raise
+                    # A local model sometimes answers in prose while tools are on. Ask once
+                    # more with tools off, which is when the JSON schema is enforced.
+                    conversation.append(UserMessage("Now give your final answer as JSON only."))
+                    used = max_calls
+                continue
+
+            results = []
+            for call in turn.tool_calls:
+                if used >= max_calls:
+                    # Every call needs a result, even ones over the budget.
+                    results.append(
+                        ToolResult(call, "Tool call limit reached. Answer now.", is_error=True)
+                    )
+                    continue
+                used += 1
+                await emit("tool", {"name": call.name, "arguments": call.arguments})
+                t0 = time.perf_counter()
+                result = await toolbox.run(call)
+                summary, count = _tool_summary(call.name, result.content)
+                if result.is_error:
+                    summary, count = result.content[:200], None
+                log.append(
+                    ToolCallLog(
+                        name=call.name,
+                        arguments=call.arguments,
+                        result_count=count,
+                        is_error=result.is_error,
+                        ms=round((time.perf_counter() - t0) * 1000),
+                    )
+                )
+                await emit("tool_result", {"name": call.name, "summary": summary})
+                results.append(result)
+            conversation.append(ToolResults(results))
+    llm_ms = round((time.perf_counter() - started) * 1000)
+
+    # Everything the model was shown: the first search, plus what its tools returned.
+    seen = toolbox.seen
+    sources = _sources(retrieved)
+    known = {s.number for s in sources}
+    for hit in seen.hits.values():
+        if hit.number not in known:
+            known.add(hit.number)
+            sources.append(
+                Source(
+                    number=hit.number,
+                    short_description=hit.short_description,
+                    status=hit.status,
+                    cosine=hit.cosine,
+                    rrf_score=hit.score,
+                    via="search_tickets",
+                )
+            )
+    for t in seen.tickets.values():
+        if t.number not in known and t.status in RESOLVED:
+            known.add(t.number)
+            sources.append(
+                Source(
+                    number=t.number,
+                    short_description=t.short_description,
+                    status=t.status,
+                    via="get_ticket",
+                )
+            )
+
+    reply = LLMReply(
+        text=turns[-1].text,
+        model=turns[-1].model,
+        input_tokens=sum(t.input_tokens for t in turns),
+        output_tokens=sum(t.output_tokens for t in turns),
+    )
+    return _finish(
+        ticket=ticket,
+        answer=answer,
+        sources=sources,
+        citable={s.number for s in sources},
+        mentionable=seen.mentioned,
+        best=_best_cosine([s.cosine for s in sources]),
+        settings=settings,
+        reply=reply,
+        mode=AskMode.AGENT,
+        prompt_version=AGENT_PROMPT_VERSION,
+        timings=Timings(search_ms=search_ms, llm_ms=llm_ms, total_ms=search_ms + llm_ms),
+        tool_calls=log,
+        llm_calls=len(turns),
     )
 
 
@@ -193,14 +438,17 @@ async def ask_ai(
     embedder: Embedder,
     llm: LLM,
     settings: Settings,
+    mode: AskMode = AskMode.PIPELINE,
+    emit: Emit = _no_emit,
 ) -> Suggestion:
-    """The whole pipeline for one ticket: retrieve, ask, check, store."""
+    """The whole thing for one ticket: retrieve, ask (pipeline or agent), check, store."""
     started = time.perf_counter()
     ticket = await tickets.get(number)
     problem = await tickets.get_problem(number)
     if ticket is None or problem is None:
         raise TicketNotFound(number)
 
+    await emit("status", {"message": "Searching similar resolved tickets"})
     # Same search as "Similar resolved tickets" on the ticket page (hybrid, resolved/closed only).
     stored = (
         problem.get("embedding") if problem.get("embedding_model") == embedder.model_id else None
@@ -216,7 +464,20 @@ async def ask_ai(
     full = {t.number: t for t in await tickets.get_many([h.number for h in hits])}
     retrieved = [Retrieved(hit=h, ticket=full[h.number]) for h in hits if h.number in full]
     search_ms = round((time.perf_counter() - started) * 1000)
+    await emit(
+        "status",
+        {
+            "message": f"Found {len(retrieved)} similar resolved ticket"
+            + ("" if len(retrieved) == 1 else "s"),
+            "best_cosine": _best_cosine([r.hit.cosine for r in retrieved]),
+        },
+    )
+    await emit("status", {"message": f"Asking {llm.model_id}"})
 
-    suggestion = await suggest(llm, ticket, retrieved, settings, search_ms)
+    if mode == AskMode.AGENT:
+        toolbox = Toolbox(tickets, embedder, exclude=number)
+        suggestion = await agent_suggest(llm, ticket, retrieved, toolbox, settings, search_ms, emit)
+    else:
+        suggestion = await suggest(llm, ticket, retrieved, settings, search_ms)
     await suggestions.add(suggestion)
     return suggestion

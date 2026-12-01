@@ -6,16 +6,25 @@ Code that needs an LLM depends on `LLM`, not on a vendor. That gives three setup
   - FakeLLM:          deterministic canned replies, for tests and CI (no network, no cost)
 Switching is one setting (LLM_PROVIDER).
 
-Two methods:
+Three methods:
   - complete():      plain text in, plain text out (the seed paraphraser uses it)
   - complete_json(): text in, JSON that follows a JSON schema out, plus token counts.
-                     Ask AI uses it, so the answer can be checked field by field.
+                     The Ask AI pipeline uses it, so the answer can be checked field by field.
+  - tool_turn():     one turn of a tool-using conversation (the Ask AI agent, step 5b). The
+                     model either asks for tools to be run, or gives its final JSON answer.
+
+The conversation for tool_turn() is kept in our own small types (UserMessage, AgentTurn,
+ToolResults) and each provider translates it into its own wire format. That's what lets the
+same agent loop run on Claude, on a local Ollama model and on FakeLLM.
 """
 
+import contextlib
 import json
 import re
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
@@ -29,6 +38,52 @@ class LLMReply:
     model: str  # which model actually answered (it can differ after a refusal fallback)
     input_tokens: int = 0
     output_tokens: int = 0
+
+
+@dataclass
+class ToolSpec:
+    """A tool the model may call: a name, what it's for, and a JSON schema for its arguments."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass
+class ToolCall:
+    id: str  # links the result back to the call
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class UserMessage:
+    text: str
+
+
+@dataclass
+class AgentTurn(LLMReply):
+    """One model reply in a tool loop: tool calls to run, or (with none) the final answer."""
+
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    # The provider's own form of this reply, sent back unchanged on the next turn. For Claude
+    # it holds thinking blocks, which must be passed back exactly as they came.
+    raw: Any = None
+
+
+@dataclass
+class ToolResult:
+    call: ToolCall
+    content: str  # what the model reads (JSON text)
+    is_error: bool = False
+
+
+@dataclass
+class ToolResults:
+    results: list[ToolResult]
+
+
+Conversation = list[UserMessage | AgentTurn | ToolResults]
 
 
 class LLMError(Exception):
@@ -52,6 +107,22 @@ class LLM(Protocol):
         self, prompt: str, *, system: str, schema: Mapping[str, Any]
     ) -> LLMReply:
         """Return a reply that is JSON matching `schema`."""
+        ...
+
+    async def tool_turn(
+        self,
+        conversation: Conversation,
+        *,
+        system: str,
+        tools: Sequence[ToolSpec],
+        schema: Mapping[str, Any],
+        allow_tools: bool = True,
+    ) -> AgentTurn:
+        """One turn of a tool loop. With allow_tools=False the model must answer now."""
+        ...
+
+    def session(self) -> AbstractContextManager[Any]:
+        """Wrap one whole conversation (so a refusal fallback sticks for all of its turns)."""
         ...
 
 
@@ -96,11 +167,19 @@ class BedrockClaudeLLM:
         # Thinking tokens count towards max_tokens, so leave room above the ~600-token answer.
         self.max_tokens = max_tokens
 
-    async def _create(
-        self, prompt: str, system: str | None, output_format: Mapping[str, Any] | None
-    ) -> LLMReply:
-        from anthropic import APIConnectionError, APIStatusError, BetaFallbackState
+    def session(self) -> AbstractContextManager[Any]:
+        # BetaFallbackState pins a conversation to the model that accepted it: if the main
+        # model refuses on turn 1, turns 2, 3, ... go straight to the fallback model.
+        from anthropic import BetaFallbackState
 
+        return BetaFallbackState()
+
+    def _params(
+        self,
+        messages: list[dict[str, Any]],
+        system: str | None,
+        output_format: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
         output_config: dict[str, Any] = {"effort": self.effort}
         if output_format is not None:
             output_config["format"] = output_format
@@ -108,16 +187,19 @@ class BedrockClaudeLLM:
             "model": self.model_id,
             "max_tokens": self.max_tokens,
             "output_config": output_config,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
         }
         if system:
             params["system"] = system
+        return params
+
+    async def _send(self, params: dict[str, Any]) -> Any:
+        """Send one request and check stop_reason. Returns the SDK's message."""
+        from anthropic import APIConnectionError, APIStatusError
+
         try:
             # client.beta.messages: the refusal-fallback middleware only handles beta requests.
-            # A fresh BetaFallbackState per question: each Ask AI is a one-off request, so a
-            # refusal on one ticket shouldn't pin later, unrelated tickets to the fallback model.
-            with BetaFallbackState():
-                res = await self._client.beta.messages.create(**params)
+            res = await self._client.beta.messages.create(**params)
         except APIStatusError as exc:  # 4xx/5xx after the SDK's own retries (429, 5xx)
             raise LLMError(f"Bedrock returned {exc.status_code}: {exc.message}") from exc
         except APIConnectionError as exc:
@@ -127,13 +209,84 @@ class BedrockClaudeLLM:
             raise LLMRefusal("The model declined to answer this request.")
         if res.stop_reason == "max_tokens":
             raise LLMError("The answer was cut off (max_tokens). Raise LLM_MAX_TOKENS.")
-        # Content can hold thinking blocks too; the answer is the text block.
-        text = "".join(block.text for block in res.content if block.type == "text")
+        return res
+
+    @staticmethod
+    def _text(res: Any) -> str:
+        # Content can hold thinking and tool_use blocks too; the answer is the text blocks.
+        return "".join(block.text for block in res.content if block.type == "text")
+
+    async def _create(
+        self, prompt: str, system: str | None, output_format: Mapping[str, Any] | None
+    ) -> LLMReply:
+        params = self._params([{"role": "user", "content": prompt}], system, output_format)
+        # A fresh fallback state per question: each one-shot Ask AI is its own conversation,
+        # so a refusal on one ticket doesn't pin later, unrelated tickets to the fallback.
+        with self.session():
+            res = await self._send(params)
         return LLMReply(
-            text=text,
+            text=self._text(res),
             model=res.model,
             input_tokens=res.usage.input_tokens,
             output_tokens=res.usage.output_tokens,
+        )
+
+    @staticmethod
+    def _messages(conversation: Conversation) -> list[dict[str, Any]]:
+        """Our conversation types -> Anthropic Messages API messages."""
+        messages: list[dict[str, Any]] = []
+        for item in conversation:
+            if isinstance(item, UserMessage):
+                messages.append({"role": "user", "content": item.text})
+            elif isinstance(item, AgentTurn):
+                # The reply's content blocks exactly as received (thinking blocks included).
+                messages.append({"role": "assistant", "content": item.raw})
+            else:
+                # All results of one turn go back together, in one user message.
+                content = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": r.call.id,
+                        "content": r.content,
+                        "is_error": r.is_error,
+                    }
+                    for r in item.results
+                ]
+                messages.append({"role": "user", "content": content})
+        return messages
+
+    async def tool_turn(
+        self,
+        conversation: Conversation,
+        *,
+        system: str,
+        tools: Sequence[ToolSpec],
+        schema: Mapping[str, Any],
+        allow_tools: bool = True,
+    ) -> AgentTurn:
+        params = self._params(
+            self._messages(conversation), system, {"type": "json_schema", "schema": schema}
+        )
+        params["tools"] = [
+            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            for t in tools
+        ]
+        # "auto": the model decides whether to call a tool. "none": the tools stay listed (so
+        # the earlier tool calls still make sense) but the model must answer now.
+        params["tool_choice"] = {"type": "auto" if allow_tools else "none"}
+        res = await self._send(params)
+        calls = [
+            ToolCall(id=block.id, name=block.name, arguments=dict(block.input))
+            for block in res.content
+            if block.type == "tool_use"
+        ]
+        return AgentTurn(
+            text="" if calls else self._text(res),
+            model=res.model,
+            input_tokens=res.usage.input_tokens,
+            output_tokens=res.usage.output_tokens,
+            tool_calls=calls,
+            raw=res.content,
         )
 
     async def complete(
@@ -200,6 +353,75 @@ class OllamaLLM:
             output_tokens=data.get("eval_count", 0),
         )
 
+    def session(self) -> AbstractContextManager[Any]:
+        return contextlib.nullcontext()
+
+    async def tool_turn(
+        self,
+        conversation: Conversation,
+        *,
+        system: str,
+        tools: Sequence[ToolSpec],
+        schema: Mapping[str, Any],
+        allow_tools: bool = True,
+    ) -> AgentTurn:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        for item in conversation:
+            if isinstance(item, UserMessage):
+                messages.append({"role": "user", "content": item.text})
+            elif isinstance(item, AgentTurn):
+                messages.append(item.raw)
+            else:
+                messages += [
+                    {"role": "tool", "content": r.content, "tool_name": r.call.name}
+                    for r in item.results
+                ]
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": 0.0},
+        }
+        if allow_tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    },
+                }
+                for t in tools
+            ]
+        else:
+            # A JSON schema in "format" would stop the model writing tool calls, so it's only
+            # sent on the turn where the model has to give its final answer.
+            body["format"] = dict(schema)
+        try:
+            res = await self.client.post("/api/chat", json=body)
+            res.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise LLMError(f"Ollama request failed: {exc}") from exc
+        data = res.json()
+        message = data["message"]
+        calls = [
+            ToolCall(
+                id=uuid.uuid4().hex,  # Ollama has no call ids; results are matched by order
+                name=c["function"]["name"],
+                arguments=c["function"].get("arguments") or {},
+            )
+            for c in message.get("tool_calls") or []
+        ]
+        return AgentTurn(
+            text="" if calls else message.get("content", ""),
+            model=self.model_id,
+            input_tokens=data.get("prompt_eval_count", 0),
+            output_tokens=data.get("eval_count", 0),
+            tool_calls=calls,
+            raw=message,
+        )
+
     async def aclose(self) -> None:
         await self.client.aclose()
 
@@ -209,10 +431,17 @@ class FakeLLM:
 
     model_id = "fake"
 
-    def __init__(self, reply: Callable[[str], str] = lambda prompt: "fake reply") -> None:
+    def __init__(
+        self,
+        reply: Callable[[str], str] = lambda prompt: "fake reply",
+        script: Callable[[Conversation, bool], AgentTurn] | None = None,
+    ) -> None:
         self.reply = reply
+        # For tool loops: a function (conversation, allow_tools) -> AgentTurn.
+        self.script = script or fake_agent
         self.prompts: list[str] = []
         self.systems: list[str | None] = []
+        self.turns: list[tuple[Conversation, bool]] = []  # what each tool_turn was sent
 
     async def complete(
         self, prompt: str, *, system: str | None = None, json_output: bool = False
@@ -231,6 +460,48 @@ class FakeLLM:
             input_tokens=len(prompt) // 4,
             output_tokens=len(text) // 4,
         )
+
+    def session(self) -> AbstractContextManager[Any]:
+        return contextlib.nullcontext()
+
+    async def tool_turn(
+        self,
+        conversation: Conversation,
+        *,
+        system: str,
+        tools: Sequence[ToolSpec],
+        schema: Mapping[str, Any],
+        allow_tools: bool = True,
+    ) -> AgentTurn:
+        self.systems.append(system)
+        self.turns.append((list(conversation), allow_tools))
+        return self.script(conversation, allow_tools)
+
+
+def fake_agent(conversation: Conversation, allow_tools: bool) -> AgentTurn:
+    """FakeLLM's default agent: search once with the ticket's title, then answer, citing the
+    first past ticket it has seen (from the first message or from the search results)."""
+    first = conversation[0]
+    assert isinstance(first, UserMessage)
+    searched = any(isinstance(item, ToolResults) for item in conversation)
+    if allow_tools and not searched:
+        title = re.search(r"Short description: (.+)", first.text)
+        query = title.group(1) if title else "error"
+        call = ToolCall(id="call_1", name="search_tickets", arguments={"query": query})
+        return AgentTurn(text="", model="fake", tool_calls=[call])
+    seen = "\n".join(
+        [first.text]
+        + [
+            r.content
+            for item in conversation
+            if isinstance(item, ToolResults)
+            for r in item.results
+        ]
+    )
+    numbers = re.findall(r'<past_ticket number="(INC\d{7})"', seen)
+    numbers += re.findall(r'"number": "(INC\d{7})"', seen)
+    text = fake_answer("".join(f'<past_ticket number="{n}"' for n in numbers[:1]))
+    return AgentTurn(text=text, model="fake", input_tokens=len(seen) // 4, output_tokens=40)
 
 
 def fake_answer(prompt: str) -> str:

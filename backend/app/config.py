@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     # below which we say "no good match" instead of guessing. 0.70 is a starting point for
     # bge-small; step 8 tunes it on the held-out queries.
     ask_top_k: int = 5
+    # "pipeline" (one model call) or "agent" (may also call read-only tools). The API and the UI
+    # can choose per request; this is the default.
+    ask_mode: str = "pipeline"
+    agent_max_tool_calls: int = 4
     ask_min_similarity: float = 0.70
 
     # Embedding model (step 4). "local" (fastembed on CPU, free), "bedrock" (Titan, production)

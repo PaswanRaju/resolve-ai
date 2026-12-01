@@ -1,4 +1,4 @@
-"""Ask AI: the model layer, the prompt, the citation check, and the /ask API.
+"""Ask AI: the model layer, the prompt, the citation check, the agent loop and the /ask API.
 
 Unit tests need nothing running: they use FakeLLM, stub clients, and mock HTTP transports.
 Integration tests use the `search_client` fixture (Atlas Local + FakeEmbedder) from conftest.py.
@@ -11,10 +11,23 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from app.ai.agent import Retrieved, build_prompt, suggest
+from app.ai.agent import AGENT_PROMPT_VERSION, Retrieved, agent_suggest, build_prompt, suggest
 from app.ai.citations import UNVERIFIED, check_citations
-from app.ai.llm import BedrockClaudeLLM, FakeLLM, LLMError, LLMRefusal, OllamaLLM, fake_answer
+from app.ai.llm import (
+    AgentTurn,
+    BedrockClaudeLLM,
+    FakeLLM,
+    LLMError,
+    LLMRefusal,
+    OllamaLLM,
+    ToolCall,
+    ToolResult,
+    ToolResults,
+    UserMessage,
+    fake_answer,
+)
 from app.ai.schemas import ANSWER_SCHEMA, AIAnswer, AnswerStep, Confidence
+from app.ai.tools import TOOLS, Seen
 from app.config import Settings, get_settings
 from app.dependencies import get_llm
 from app.main import app
@@ -392,3 +405,324 @@ def test_ask_errors(ask_client) -> None:
     assert client.post(f"/tickets/{me}/ask").status_code == 422
     use(FakeLLM(lambda p: "not json"))
     assert client.post(f"/tickets/{me}/ask").status_code == 502
+
+
+# ------------------------------------------------------------ agent loop (no DB)
+
+
+class StubToolbox:
+    """Stands in for tools.Toolbox: search_tickets always finds INC0010050."""
+
+    def __init__(self) -> None:
+        self.seen = Seen()
+        self.calls: list[ToolCall] = []
+
+    async def run(self, call: ToolCall) -> ToolResult:
+        self.calls.append(call)
+        if call.name == "search_tickets":
+            hit = PAST[0].hit.model_copy(
+                update={
+                    "number": "INC0010050",
+                    "short_description": "Outlook 0x800CCC0E",
+                    "cosine": 0.91,
+                }
+            )
+            self.seen.hits[hit.number] = hit
+            self.seen.mentioned.add(hit.number)
+            body = {"query": call.arguments["query"], "results": [{"number": "INC0010050"}]}
+            return ToolResult(call, json.dumps(body))
+        if call.name == "list_recent_incidents":
+            self.seen.mentioned.add("INC0012000")
+            body = {
+                "category": "email",
+                "days": 7,
+                "count": 1,
+                "tickets": [{"number": "INC0012000"}],
+            }
+            return ToolResult(call, json.dumps(body))
+        return ToolResult(call, "Unknown tool", is_error=True)
+
+
+def turn_with(*calls: tuple[str, dict]) -> AgentTurn:
+    return AgentTurn(
+        text="",
+        model="fake",
+        input_tokens=100,
+        output_tokens=10,
+        tool_calls=[ToolCall(id=f"c{i}", name=n, arguments=a) for i, (n, a) in enumerate(calls)],
+    )
+
+
+def final(steps: list[tuple[str, list[str]]], **overrides) -> AgentTurn:
+    return AgentTurn(
+        text=answer_json(steps, **overrides), model="fake", input_tokens=100, output_tokens=50
+    )
+
+
+def run_agent(script, retrieved=PAST, settings=SETTINGS):
+    llm = FakeLLM(script=script)
+    box = StubToolbox()
+    events: list[tuple[str, dict]] = []
+
+    async def emit(event, data):
+        events.append((event, data))
+
+    s = asyncio.run(agent_suggest(llm, NEW, retrieved, box, settings, search_ms=5, emit=emit))
+    return s, llm, box, events
+
+
+def test_agent_searches_again_and_cites_what_it_found() -> None:
+    def script(conversation, allow_tools):
+        if len(conversation) == 1:
+            return turn_with(("search_tickets", {"query": "0x800CCC0E"}))
+        return final([("Repair the Outlook profile.", ["INC0010050"])])
+
+    s, llm, box, events = run_agent(script)
+    assert s.mode == "agent" and s.prompt_version == AGENT_PROMPT_VERSION
+    assert s.answer.steps[0].citations == ["INC0010050"]
+    added = [src for src in s.sources if src.number == "INC0010050"]
+    assert added[0].via == "search_tickets" and added[0].cited
+    assert s.best_cosine == pytest.approx(0.91)
+    assert [(c.name, c.result_count) for c in s.tool_calls] == [("search_tickets", 1)]
+    assert s.llm_calls == 2 and s.usage.input_tokens == 200
+    assert [e for e, _ in events] == ["tool", "tool_result"]
+    assert events[1][1]["summary"] == "found 1 ticket"
+    # The second turn was sent the tool call and its result, and tools were still allowed.
+    conversation, allow = llm.turns[1]
+    assert isinstance(conversation[1], AgentTurn) and isinstance(conversation[2], ToolResults)
+    assert allow
+    assert "tools" in llm.systems[0]
+
+
+def test_agent_can_answer_without_tools() -> None:
+    s, llm, box, _ = run_agent(lambda c, allow: final([("Update.", ["INC0010001"])]))
+    assert s.llm_calls == 1 and s.tool_calls == [] and box.calls == []
+    assert s.answer.steps[0].citations == ["INC0010001"]
+
+
+def test_agent_tool_calls_are_capped_at_four() -> None:
+    def script(conversation, allow_tools):
+        if not allow_tools:
+            return final([("Update.", ["INC0010001"])])
+        # Greedy: asks for 3 searches at a time.
+        return turn_with(*[("search_tickets", {"query": f"q{i}"}) for i in range(3)])
+
+    s, llm, box, _ = run_agent(script)
+    assert len(box.calls) == 4 and len(s.tool_calls) == 4
+    assert [allow for _, allow in llm.turns] == [True, True, False]
+    # The 6th requested call got an error result instead of running.
+    over = llm.turns[2][0][-1]
+    assert isinstance(over, ToolResults)
+    assert over.results[-1].is_error and "limit" in over.results[-1].content
+
+
+def test_agent_retries_once_with_tools_off_when_it_answers_in_prose() -> None:
+    def script(conversation, allow_tools):
+        if allow_tools:
+            return AgentTurn(text="I think it's the VPN client.", model="fake")
+        return final([("Update.", ["INC0010001"])])
+
+    s, llm, _, _ = run_agent(script)
+    assert s.llm_calls == 2
+    assert isinstance(llm.turns[1][0][-1], UserMessage)
+
+
+def test_agent_gives_up_on_junk_once_tools_are_off() -> None:
+    with pytest.raises(LLMError):
+        run_agent(lambda c, allow: AgentTurn(text="still prose", model="fake"))
+
+
+def test_recent_incidents_can_be_mentioned_but_not_cited() -> None:
+    def script(conversation, allow_tools):
+        if len(conversation) == 1:
+            return turn_with(("list_recent_incidents", {"category": "email"}))
+        return final([("Outage: see INC0012000.", ["INC0012000", "INC0010001"])])
+
+    s, *_ = run_agent(script)
+    step = s.answer.steps[0]
+    assert step.citations == ["INC0010001"]
+    assert "INC0012000" in step.text  # mentioned, not scrubbed
+    assert s.removed_citations == ["INC0012000"]
+
+
+def test_default_fake_agent_searches_with_the_ticket_title() -> None:
+    llm = FakeLLM()
+    box = StubToolbox()
+    s = asyncio.run(agent_suggest(llm, NEW, PAST, box, SETTINGS))
+    assert box.calls[0].arguments == {"query": "VPN drops at home"}
+    assert s.answer.steps[0].citations == ["INC0010001"]
+
+
+# --------------------------------------------------- tool turns per provider
+
+
+def test_ollama_tool_turn_request_shape() -> None:
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if "tools" in body:
+            call = {"function": {"name": "search_tickets", "arguments": {"query": "vpn"}}}
+            message = {"role": "assistant", "content": "", "tool_calls": [call]}
+        else:
+            message = {"role": "assistant", "content": answer_json([("Update.", [])])}
+        return httpx.Response(
+            200, json={"message": message, "prompt_eval_count": 10, "eval_count": 2}
+        )
+
+    llm = OllamaLLM("http://ollama", "qwen2.5:7b")
+    llm.client = httpx.AsyncClient(base_url="http://ollama", transport=httpx.MockTransport(handler))
+
+    async def go():
+        conversation = [UserMessage("ticket")]
+        turn = await llm.tool_turn(conversation, system="s", tools=TOOLS, schema=ANSWER_SCHEMA)
+        assert [c.name for c in turn.tool_calls] == ["search_tickets"]
+        conversation += [turn, ToolResults([ToolResult(turn.tool_calls[0], '{"results": []}')])]
+        return await llm.tool_turn(
+            conversation, system="s", tools=TOOLS, schema=ANSWER_SCHEMA, allow_tools=False
+        )
+
+    last = asyncio.run(go())
+    AIAnswer.model_validate_json(last.text)
+    first, second = sent
+    assert [t["function"]["name"] for t in first["tools"]] == [t.name for t in TOOLS]
+    assert "format" not in first  # a schema here would stop the model calling tools
+    assert second["format"] == ANSWER_SCHEMA and "tools" not in second
+    assert [m["role"] for m in second["messages"]] == ["system", "user", "assistant", "tool"]
+    assert second["messages"][3]["tool_name"] == "search_tickets"
+
+
+def test_bedrock_tool_turn_sends_back_thinking_and_tool_results() -> None:
+    """The real SDK against a mock transport: the second request must carry the first reply's
+    content blocks unchanged (thinking included) and the tool result for its tool_use id."""
+    import httpx2
+    from anthropic import AsyncAnthropicBedrockMantle
+
+    sent = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        base = {"id": "msg", "type": "message", "role": "assistant", "model": body["model"]}
+        base |= {"stop_sequence": None, "usage": {"input_tokens": 50, "output_tokens": 5}}
+        if len(sent) == 1:
+            content = [
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {
+                    "type": "tool_use",
+                    "id": "tu_1",
+                    "name": "search_tickets",
+                    "input": {"query": "0x800CCC0E"},
+                },
+            ]
+            return httpx2.Response(200, json=base | {"content": content, "stop_reason": "tool_use"})
+        text = {"type": "text", "text": answer_json([("Update.", [])])}
+        return httpx2.Response(200, json=base | {"content": [text], "stop_reason": "end_turn"})
+
+    client = AsyncAnthropicBedrockMantle(
+        aws_region="us-east-1",
+        aws_access_key="AKIATEST",
+        aws_secret_key="test-secret",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    llm = BedrockClaudeLLM("anthropic.claude-opus-5-5", client=client)
+
+    async def go():
+        conversation = [UserMessage("ticket")]
+        turn = await llm.tool_turn(conversation, system="s", tools=TOOLS, schema=ANSWER_SCHEMA)
+        assert turn.tool_calls == [ToolCall("tu_1", "search_tickets", {"query": "0x800CCC0E"})]
+        conversation += [turn, ToolResults([ToolResult(turn.tool_calls[0], '{"results": []}')])]
+        return await llm.tool_turn(
+            conversation, system="s", tools=TOOLS, schema=ANSWER_SCHEMA, allow_tools=False
+        )
+
+    last = asyncio.run(go())
+    AIAnswer.model_validate_json(last.text)
+    first, second = sent
+    assert first["tool_choice"] == {"type": "auto"} and second["tool_choice"] == {"type": "none"}
+    assert [t["name"] for t in first["tools"]] == [t.name for t in TOOLS]
+    assert first["output_config"]["format"]["type"] == "json_schema"
+    assistant = second["messages"][1]
+    assert assistant["role"] == "assistant"
+    assert assistant["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig"}
+    assert second["messages"][2]["content"][0]["tool_use_id"] == "tu_1"
+
+
+# ------------------------------------------- integration (/ask agent + stream)
+
+
+def _events(text: str) -> list[tuple[str, dict]]:
+    out = []
+    for block in text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        out.append((lines["event"], json.loads(lines["data"])))
+    return out
+
+
+def test_ask_agent_mode_runs_real_tools(ask_client) -> None:
+    client, numbers, _ = ask_client
+    me = numbers["VPN dropping at home again"]
+    res = client.post(f"/tickets/{me}/ask?mode=agent")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["mode"] == "agent" and body["llm_calls"] == 2
+    [call] = body["tool_calls"]
+    assert call["name"] == "search_tickets" and call["result_count"] >= 1
+    vpn = {
+        numbers["VPN disconnects every 10 minutes"],
+        numbers["VPN keeps dropping when working from home"],
+    }
+    assert body["answer"]["steps"][0]["citations"][0] in vpn
+
+
+def test_ask_streams_progress_then_the_answer(ask_client) -> None:
+    client, numbers, _ = ask_client
+    me = numbers["VPN disconnects on my home network"]
+    res = client.post(f"/tickets/{me}/ask?mode=agent&stream=true")
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("text/event-stream")
+    events = _events(res.text)
+    names = [e for e, _ in events]
+    assert names[0] == "status" and names[-1] == "suggestion"
+    assert "tool" in names and "tool_result" in names
+    assert events[1][1]["message"].startswith("Found ")
+    assert events[-1][1]["ticket_number"] == me
+
+
+def test_streaming_errors(ask_client) -> None:
+    client, numbers, use = ask_client
+    assert client.post("/tickets/INC0099999/ask?stream=true").status_code == 404
+    use(FakeLLM(lambda p: "not json"))
+    me = numbers["VPN disconnects on my home network"]
+    events = _events(client.post(f"/tickets/{me}/ask?stream=true").text)
+    assert events[-1][0] == "error" and events[-1][1]["status"] == 502
+
+
+def test_agent_tools_read_real_tickets(ask_client, monkeypatch) -> None:
+    client, numbers, use = ask_client
+    # Only 1 ticket from the first search, so the printer ticket can only come from get_ticket.
+    monkeypatch.setattr(get_settings(), "ask_top_k", 1)
+    me = numbers["VPN disconnects on my home network"]
+    printer = numbers["Printer queue stuck"]
+
+    def script(conversation, allow_tools):
+        if len(conversation) == 1:
+            return turn_with(
+                ("get_ticket", {"number": printer}),
+                ("list_recent_incidents", {"category": "network", "days": 1}),
+                ("get_ticket", {"number": "not-a-number"}),
+            )
+        return final([("Restart the spooler.", [printer])])
+
+    use(FakeLLM(script=script))
+    body = client.post(f"/tickets/{me}/ask?mode=agent").json()
+    calls = body["tool_calls"]
+    assert [(c["name"], c["result_count"], c["is_error"]) for c in calls] == [
+        ("get_ticket", 1, False),
+        # The other 3 network tickets opened today (2 resolved VPN, 1 open), not this one.
+        ("list_recent_incidents", 3, False),
+        ("get_ticket", None, True),
+    ]
+    source = next(s for s in body["sources"] if s["number"] == printer)
+    assert source["via"] == "get_ticket" and source["cited"]
