@@ -67,6 +67,13 @@ jobs:
         run: |
           python -m scripts.eval_retrieval --out retrieval.md
           cat retrieval.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Cache speed-up (Ask AI and search, uncached vs cached)
+        env:
+          EMBEDDING_PROVIDER: local
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed
+        run: |
+          python -m scripts.measure_cache --n 30 --out cache.md
+          cat cache.md >> "$GITHUB_STEP_SUMMARY"
 
   frontend:
     name: Frontend (lint + typecheck + build)
