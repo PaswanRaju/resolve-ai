@@ -40,7 +40,9 @@ export default async function TicketPage({ params }: Props) {
         </h1>
       </div>
       <p className="muted">
-        Opened by {t.caller} on {formatDate(t.created_at)} · {t.category} ·{" "}
+        Opened by {t.caller} on {formatDate(t.created_at)} · {t.category}
+        {t.subcategory ? ` / ${t.subcategory}` : ""}
+        {t.configuration_item ? ` · ${t.configuration_item}` : ""} ·{" "}
         <span className={`pill p${t.priority[0]}`}>{label(t.priority)}</span>{" "}
         <span className={`pill s-${t.status}`}>{label(t.status)}</span>
       </p>

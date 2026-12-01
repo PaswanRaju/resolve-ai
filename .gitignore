@@ -237,3 +237,6 @@ yarn-error.log*
 .DS_Store
 .vscode/
 .idea/
+
+# Generated seed data (reproducible with `make seed-data`)
+/backend/data/

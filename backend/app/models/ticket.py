@@ -46,6 +46,8 @@ class TicketCreate(BaseModel):
     category: str = "general"
     priority: Priority = Priority.MODERATE
     caller: str = Field(min_length=1)
+    subcategory: str | None = None
+    configuration_item: str | None = Field(default=None, examples=["GlobalProtect 6.2"])
 
 
 class TicketUpdate(BaseModel):
@@ -71,6 +73,9 @@ class Ticket(TicketCreate):
     """A stored ticket."""
 
     number: str = Field(pattern=r"^INC\d{7}$", examples=["INC0010001"])
+    source: str = (
+        "portal"  # "portal" (opened in the app), "synthetic" (seed data), later "servicenow"
+    )
     status: Status = Status.NEW
     assignment_group: str | None = None
     work_notes: list[WorkNote] = Field(default_factory=list)
@@ -79,6 +84,25 @@ class Ticket(TicketCreate):
     resolved_at: datetime | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
+
+
+class TicketLabels(BaseModel):
+    """Hidden ground truth on synthetic tickets: which known problem the ticket really is.
+
+    Stored in MongoDB so evaluations can check search results, but never returned by the API:
+    the repository leaves it out of every read, and `Ticket` has no such field.
+    """
+
+    archetype_id: str
+    root_cause_id: str
+    vague: bool = False  # description deliberately too vague to diagnose
+    duplicate_group: str | None = None  # tickets reporting the same incident share this id
+
+
+class LabeledTicket(Ticket):
+    """A ticket plus its hidden labels. Only the seed loader and evaluations use this."""
+
+    labels: TicketLabels | None = None
 
 
 class TicketList(BaseModel):

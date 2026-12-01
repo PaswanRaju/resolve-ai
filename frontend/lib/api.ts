@@ -12,6 +12,9 @@ export type Ticket = {
   short_description: string;
   description: string;
   category: string;
+  subcategory: string | null;
+  configuration_item: string | null;
+  source: string;
   priority: Priority;
   caller: string;
   status: Status;
