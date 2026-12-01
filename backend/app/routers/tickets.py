@@ -6,13 +6,16 @@ GET    /tickets/{number}              one ticket
 PATCH  /tickets/{number}              change fields (priority, status, assignment group, ...)
 POST   /tickets/{number}/work-notes   add a work note
 POST   /tickets/{number}/resolve      resolve with resolution notes
+
+Similar-ticket search lives in routers/search.py.
 """
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, status
 
-from app.dependencies import get_ticket_repo
+from app.ai.embeddings import Embedder
+from app.dependencies import get_optional_embedder, get_ticket_repo
 from app.models.ticket import (
     Priority,
     ResolveRequest,
@@ -24,10 +27,12 @@ from app.models.ticket import (
     WorkNoteCreate,
 )
 from app.repositories.tickets import TicketRepository
+from app.search.embedding import embed_ticket
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
 
 Repo = Annotated[TicketRepository, Depends(get_ticket_repo)]
+OptionalEmbedder = Annotated[Embedder | None, Depends(get_optional_embedder)]
 TicketNumber = Annotated[str, Path(pattern=r"^INC\d{7}$", examples=["INC0010001"])]
 
 
@@ -42,8 +47,15 @@ async def _get_open_ticket(repo: TicketRepository, number: str) -> Ticket:
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_ticket(data: TicketCreate, repo: Repo) -> Ticket:
-    return await repo.create(data)
+async def create_ticket(
+    data: TicketCreate, repo: Repo, embedder: OptionalEmbedder, background: BackgroundTasks
+) -> Ticket:
+    ticket = await repo.create(data)
+    # Embed after the response is sent, so opening a ticket stays fast. Open tickets get a
+    # vector too, so they can look up similar past tickets straight away.
+    if embedder is not None:
+        background.add_task(embed_ticket, repo, embedder, ticket.number)
+    return ticket
 
 
 @router.get("")
@@ -68,7 +80,13 @@ async def get_ticket(number: TicketNumber, repo: Repo) -> Ticket:
 
 
 @router.patch("/{number}")
-async def update_ticket(number: TicketNumber, changes: TicketUpdate, repo: Repo) -> Ticket:
+async def update_ticket(
+    number: TicketNumber,
+    changes: TicketUpdate,
+    repo: Repo,
+    embedder: OptionalEmbedder,
+    background: BackgroundTasks,
+) -> Ticket:
     ticket = await _get_open_ticket(repo, number)
     if changes.status == Status.RESOLVED and ticket.status != Status.RESOLVED:
         raise HTTPException(
@@ -77,6 +95,10 @@ async def update_ticket(number: TicketNumber, changes: TicketUpdate, repo: Repo)
         )
     updated = await repo.update(number, changes)
     assert updated is not None
+    # The vector describes the problem, so only problem text changes need a new one.
+    problem_changed = changes.model_fields_set & {"short_description", "description", "category"}
+    if embedder is not None and problem_changed:
+        background.add_task(embed_ticket, repo, embedder, number)
     return updated
 
 

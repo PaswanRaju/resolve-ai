@@ -40,6 +40,23 @@ jobs:
         run: |
           python -m seed.generate --n 2000 --seed 42 --out data/tickets.jsonl
           python -m seed.load data/tickets.jsonl --replace
+      - name: Cache the local embedding model
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fastembed
+          key: fastembed-bge-small-en-v1.5
+      - name: Embed the seeded tickets and build the search indexes
+        env:
+          EMBEDDING_PROVIDER: local
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed
+        run: python -m scripts.reembed
+      - name: Retrieval evaluation (200 held-out queries, 3 search modes)
+        env:
+          EMBEDDING_PROVIDER: local
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed
+        run: |
+          python -m scripts.eval_retrieval --out retrieval.md
+          cat retrieval.md >> "$GITHUB_STEP_SUMMARY"
 
   frontend:
     name: Frontend (lint + typecheck + build)

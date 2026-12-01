@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from pymongo import ASCENDING, DESCENDING, ReturnDocument
+from pymongo import ASCENDING, DESCENDING, ReturnDocument, UpdateOne
 from pymongo.asynchronous.database import AsyncDatabase
 
 from app.models.ticket import (
@@ -25,8 +25,18 @@ from app.models.ticket import (
 
 NUMBER_OFFSET = 10000  # first ticket is INC0010001, like a fresh ServiceNow instance
 
-# What reads return: never MongoDB's internal _id, and never the hidden evaluation labels.
-PUBLIC_FIELDS = {"_id": 0, "labels": 0}
+# What reads return: never MongoDB's internal _id, the hidden evaluation labels, or the
+# embedding (384 to 1,024 numbers that only the search code needs).
+PUBLIC_FIELDS = {"_id": 0, "labels": 0, "embedding": 0, "embedding_model": 0, "embedded_at": 0}
+
+# The fields an embedding is built from (see app.search.hybrid.problem_text).
+PROBLEM_FIELDS = (
+    "short_description",
+    "description",
+    "category",
+    "subcategory",
+    "configuration_item",
+)
 
 
 class TicketRepository:
@@ -84,6 +94,37 @@ class TicketRepository:
         doc = await self.tickets.find_one({"number": number}, PUBLIC_FIELDS)
         return Ticket(**doc) if doc else None
 
+    async def get_problem(self, number: str) -> dict[str, Any] | None:
+        """The problem fields of a ticket, plus its stored embedding and model if it has one."""
+        fields = {"_id": 0, "number": 1, "embedding": 1, "embedding_model": 1}
+        fields.update(dict.fromkeys(PROBLEM_FIELDS, 1))
+        return await self.tickets.find_one({"number": number}, fields)
+
+    async def set_embedding(self, number: str, vector: list[float], model_id: str) -> None:
+        await self.set_embeddings([(number, vector)], model_id)
+
+    async def set_embeddings(
+        self, vectors: Sequence[tuple[str, list[float]]], model_id: str
+    ) -> None:
+        """Store many embeddings in one round trip to MongoDB (bulk_write)."""
+        now = datetime.now(UTC)
+        await self.tickets.bulk_write(
+            [
+                UpdateOne(
+                    {"number": number},
+                    {"$set": {"embedding": v, "embedding_model": model_id, "embedded_at": now}},
+                )
+                for number, v in vectors
+            ],
+            ordered=False,
+        )
+
+    def needing_embedding(self, model_id: str, everything: bool = False):
+        """Tickets with no embedding from `model_id` (or all tickets), as problem fields only."""
+        query = {} if everything else {"embedding_model": {"$ne": model_id}}
+        fields = {"_id": 0, "number": 1, **dict.fromkeys(PROBLEM_FIELDS, 1)}
+        return self.tickets.find(query, fields)
+
     async def list(
         self,
         *,
@@ -99,7 +140,7 @@ class TicketRepository:
         if priority:
             query["priority"] = priority
         if q:
-            # Plain text match for now. Semantic search (embeddings) comes in step 4.
+            # Simple substring filter for the list page. Ranked search by meaning is POST /search.
             pattern = {"$regex": re.escape(q), "$options": "i"}
             query["$or"] = [{"short_description": pattern}, {"description": pattern}]
 

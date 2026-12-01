@@ -15,5 +15,5 @@ def test_readiness_reports_each_dependency() -> None:
     with TestClient(app) as client:
         res = client.get("/health/ready")
     body = res.json()
-    assert set(body["checks"]) == {"mongo", "redis"}
+    assert set(body["checks"]) == {"mongo", "redis", "search"}
     assert res.status_code in (200, 503)

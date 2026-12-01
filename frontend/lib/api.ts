@@ -29,6 +29,25 @@ export type Ticket = {
 
 export type TicketList = { items: Ticket[]; total: number; limit: number; skip: number };
 
+export type SearchMode = "hybrid" | "vector" | "keyword";
+export const SEARCH_MODES: SearchMode[] = ["hybrid", "vector", "keyword"];
+
+export type SearchHit = {
+  number: string;
+  short_description: string;
+  category: string;
+  configuration_item: string | null;
+  status: Status;
+  resolution_notes: string | null;
+  resolved_at: string | null;
+  score: number;
+  found_by: ("vector" | "keyword")[];
+  vector_rank: number | null;
+  keyword_rank: number | null;
+};
+
+export type SearchResults = { mode: SearchMode; hits: SearchHit[] };
+
 export const PRIORITIES: Priority[] = ["1-critical", "2-high", "3-moderate", "4-low"];
 export const STATUSES: Status[] = ["new", "in_progress", "on_hold", "resolved", "closed"];
 
@@ -63,4 +82,9 @@ export function label(value: string): string {
 
 export function formatDate(iso: string): string {
   return new Date(iso).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
+}
+
+export function snippet(text: string | null, max = 180): string {
+  if (!text) return "";
+  return text.length <= max ? text : `${text.slice(0, max).trimEnd()}…`;
 }
