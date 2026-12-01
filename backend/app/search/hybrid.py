@@ -20,6 +20,7 @@ from typing import Any
 from pymongo.asynchronous.collection import AsyncCollection
 
 from app.ai.embeddings import Embedder
+from app.cache import Cache
 from app.models.search import SearchHit, SearchMode
 from app.models.ticket import Status
 from app.search.indexes import TEXT_INDEX, VECTOR_INDEX
@@ -197,3 +198,42 @@ async def search(
         )
         for number, score in fused[:k]
     ]
+
+
+async def cached_search(
+    cache: Cache | None,
+    collection: AsyncCollection,
+    embedder: Embedder,
+    *,
+    text: str,
+    mode: SearchMode = SearchMode.HYBRID,
+    k: int = 10,
+    exclude: str | None = None,
+    query_vector: Sequence[float] | None = None,
+    ttl_s: int = 300,
+) -> list[SearchHit]:
+    """`search`, with results kept in Redis for a few minutes (see app/cache.py).
+
+    The key includes the search generation, which goes up whenever a newly resolved ticket
+    becomes searchable, so a cached result never hides a fix that was just added.
+    """
+    if cache is None:
+        return await search(
+            collection,
+            embedder,
+            text=text,
+            mode=mode,
+            k=k,
+            exclude=exclude,
+            query_vector=query_vector,
+        )
+    generation = await cache.search_generation()
+    parts = [generation, embedder.model_id, mode.value, k, exclude, text]
+    if generation >= 0 and (stored := await cache.get("search", parts)) is not None:
+        return [SearchHit(**hit) for hit in stored]
+    hits = await search(
+        collection, embedder, text=text, mode=mode, k=k, exclude=exclude, query_vector=query_vector
+    )
+    if generation >= 0:
+        await cache.set("search", parts, [h.model_dump(mode="json") for h in hits], ttl_s)
+    return hits

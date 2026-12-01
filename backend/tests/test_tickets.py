@@ -77,7 +77,7 @@ def test_update_resolved_ticket_keeps_status(client, new_ticket) -> None:
     t = new_ticket()
     client.post(
         f"/tickets/{t['number']}/resolve",
-        json={"resolution_notes": "Replaced the network cable.", "resolved_by": "asmith"},
+        json={"resolution_notes": "Replaced the network cable."},
     )
     res = client.patch(f"/tickets/{t['number']}", json={"status": "resolved", "priority": "4-low"})
     assert res.status_code == 200
@@ -88,49 +88,49 @@ def test_add_work_note(client, new_ticket) -> None:
     t = new_ticket()
     res = client.post(
         f"/tickets/{t['number']}/work-notes",
-        json={"author": "asmith", "body": "Checked VPN logs, client is on version 6.1."},
+        json={"body": "Checked VPN logs, client is on version 6.1."},
     )
     assert res.status_code == 201
     notes = res.json()["work_notes"]
     assert len(notes) == 1
-    assert notes[0]["author"] == "asmith"
+    # The author is whoever is logged in, not something the client can choose.
+    assert notes[0]["author"] == "demo.engineer"
 
 
 def test_resolve(client, new_ticket) -> None:
     t = new_ticket()
     res = client.post(
         f"/tickets/{t['number']}/resolve",
-        json={"resolution_notes": "Upgraded GlobalProtect to 6.2.", "resolved_by": "asmith"},
+        json={"resolution_notes": "Upgraded GlobalProtect to 6.2."},
     )
     assert res.status_code == 200
     body = res.json()
     assert body["status"] == "resolved"
     assert body["resolved_at"] is not None
+    assert body["resolved_by"] == "demo.engineer"
 
     again = client.post(
         f"/tickets/{t['number']}/resolve",
-        json={"resolution_notes": "Upgraded GlobalProtect to 6.2.", "resolved_by": "asmith"},
+        json={"resolution_notes": "Upgraded GlobalProtect to 6.2."},
     )
     assert again.status_code == 409
 
 
 def test_resolve_needs_real_notes(client, new_ticket) -> None:
     t = new_ticket()
-    res = client.post(
-        f"/tickets/{t['number']}/resolve", json={"resolution_notes": "fixed", "resolved_by": "a"}
-    )
+    res = client.post(f"/tickets/{t['number']}/resolve", json={"resolution_notes": "fixed"})
     assert res.status_code == 422
 
 
 def test_closed_ticket_is_read_only(client, new_ticket) -> None:
     t = new_ticket()
     client.patch(f"/tickets/{t['number']}", json={"status": "closed"})
-    note = client.post(f"/tickets/{t['number']}/work-notes", json={"author": "a", "body": "x"})
+    note = client.post(f"/tickets/{t['number']}/work-notes", json={"body": "x"})
     assert note.status_code == 409
     assert client.patch(f"/tickets/{t['number']}", json={"priority": "4-low"}).status_code == 409
 
 
 def test_actions_on_missing_ticket_are_404(client) -> None:
     assert client.patch("/tickets/INC0099999", json={"priority": "4-low"}).status_code == 404
-    note = client.post("/tickets/INC0099999/work-notes", json={"author": "a", "body": "x"})
+    note = client.post("/tickets/INC0099999/work-notes", json={"body": "x"})
     assert note.status_code == 404

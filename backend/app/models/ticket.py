@@ -26,15 +26,15 @@ def _now() -> datetime:
 
 
 class WorkNoteCreate(BaseModel):
-    """What an engineer sends to add a work note."""
+    """What an engineer sends to add a work note. The author is the logged-in user."""
 
-    author: str = Field(min_length=1)
     body: str = Field(min_length=1)
 
 
 class WorkNote(WorkNoteCreate):
     """A note an engineer adds while working the ticket. These feed the RAG index later."""
 
+    author: str = Field(min_length=1)
     created_at: datetime = Field(default_factory=_now)
 
 
@@ -65,8 +65,9 @@ class TicketUpdate(BaseModel):
 
 
 class ResolveRequest(BaseModel):
+    """Resolution notes. The engineer who resolves is the logged-in user."""
+
     resolution_notes: str = Field(min_length=10)
-    resolved_by: str = Field(min_length=1)
 
 
 class Ticket(TicketCreate):
