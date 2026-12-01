@@ -1,0 +1,1697 @@
+# Catalogue of known IT problems used to generate synthetic tickets.
+#
+# Each archetype is a kind of problem users report. Each has 2 to 4 root causes, and each root
+# cause has the fix an engineer actually applies. A generated ticket picks one archetype and one
+# root cause, so we always know the "right answer" for it (the hidden labels).
+#
+# Fields:
+#   id, category, subcategory, group (assignment group), ci (configuration items)
+#   priority:  list sampled from: 1 critical, 2 high, 3 moderate, 4 low
+#   short:     short descriptions a caller might type
+#   describe:  longer caller descriptions
+#   vague:     unhelpful descriptions (used for about 10% of tickets)
+#   checks:    investigation notes that did NOT find the cause (dead ends)
+#   causes:    root causes. hint = extra detail the caller may mention,
+#              found = work note where the engineer finds the cause,
+#              fix = steps applied, summary = one-line root cause
+#
+# Placeholders filled by the generator: {ci} {device} {site} {n} {app}
+#
+# All fixes are standard, well-known procedures. Review and make them match how your team works.
+
+- id: vpn-drops
+  category: network
+  subcategory: vpn
+  group: Network Operations
+  ci: [GlobalProtect 6.2, GlobalProtect 6.1]
+  priority: [3, 3, 2, 4]
+  short:
+    - VPN disconnects every few minutes
+    - GlobalProtect keeps dropping
+    - GP kicks me out when working from home
+    - VPN connection unstable, have to reconnect all the time
+  describe:
+    - "{ci} connects fine but drops after about {n} minutes and I have to reconnect. Happens every day now."
+    - Working from home and the VPN keeps cutting out in the middle of calls. Very hard to get any work done.
+    - Every time I'm on the VPN for a while it disconnects and shows 'gateway unreachable'. Reconnecting works for a bit.
+  vague:
+    - vpn not working
+    - internet keeps going off
+  checks:
+    - Checked GlobalProtect logs (PanGPS.log). Repeated tunnel keepalive timeouts but no auth errors.
+    - Confirmed user account is fine and not locked. Issue is with the connection, not login.
+    - Asked user to try mobile hotspot for a day to compare.
+  causes:
+    - id: mtu
+      hint:
+        - "Seems worse when I'm on a video call or uploading big files."
+      found:
+        - "Packet capture shows large packets being dropped. Home router is on PPPoE with MTU 1492, tunnel MTU is still 1500, so big packets fragment and the tunnel stalls."
+      fix:
+        - "Lowered GlobalProtect tunnel MTU to 1400 in the gateway client config"
+        - "Had user reconnect to pick up the new config"
+        - "Monitored a 2 hour session with no drops"
+      summary: Tunnel MTU larger than the home connection's MTU, causing fragmentation and stalls
+    - id: wifi-power-saving
+      hint:
+        - "Only happens on my laptop's Wi-Fi. When I plug in a cable it seems ok."
+      found:
+        - "Event log shows the Wi-Fi adapter going to sleep (power management) right before each disconnect."
+      fix:
+        - "Disabled 'Allow the computer to turn off this device to save power' on the Wi-Fi adapter"
+        - "Updated the Wi-Fi driver from the vendor site"
+        - "Set power plan to balanced with wireless adapter on max performance"
+      summary: Wi-Fi adapter power saving put the adapter to sleep and broke the tunnel
+    - id: old-client
+      hint:
+        - "I think it started after I came back from leave."
+      found:
+        - "Client is on an old GlobalProtect build that has a known keepalive bug. Laptop missed the push while user was on leave."
+      fix:
+        - "Upgraded GlobalProtect to {ci} via Company Portal"
+        - "Rebooted laptop"
+        - "Confirmed stable connection over a full afternoon"
+      summary: Outdated GlobalProtect client with a known keepalive bug
+
+- id: vpn-cannot-connect
+  category: network
+  subcategory: vpn
+  group: Network Operations
+  ci: [GlobalProtect 6.2]
+  priority: [2, 2, 3]
+  short:
+    - Cannot connect to VPN
+    - GlobalProtect stuck on 'connecting'
+    - VPN says portal not reachable
+  describe:
+    - VPN won't connect at all this morning. It just spins on 'Connecting...' and then fails.
+    - Getting an error in GlobalProtect when I try to connect from home. Was working yesterday.
+    - Can't get onto VPN so I can't reach any internal sites. Have a deadline today, please help.
+  vague:
+    - cant work from home
+    - nothing loads
+  checks:
+    - Verified portal is up and other remote users are connecting fine. Not an outage.
+    - User can browse public internet normally, so home connection is ok.
+  causes:
+    - id: expired-cert
+      hint:
+        - "The error mentions something about a certificate."
+      found:
+        - "Machine certificate used for pre-logon expired {n} days ago. Auto-enrollment failed because the laptop hasn't been on the corporate network for months."
+      fix:
+        - "Connected user through on-demand VPN with user-cert fallback"
+        - "Ran gpupdate /force and certutil -pulse to re-enroll the machine certificate"
+        - "Verified new cert in the local machine store"
+        - "Connected successfully"
+      summary: Expired machine certificate blocked VPN authentication
+    - id: password-changed
+      hint:
+        - "I changed my password yesterday if that matters."
+      found:
+        - "Saved credentials in GlobalProtect are the old password. Portal logs show repeated auth failures for the user."
+      fix:
+        - "Cleared saved credentials in GlobalProtect (Settings > Sign Out)"
+        - "Signed in with the new password"
+        - "Confirmed connection"
+      summary: GlobalProtect was using cached credentials from before a password change
+    - id: hotel-wifi-blocks
+      hint:
+        - "I'm travelling and on the hotel Wi-Fi."
+      found:
+        - "Network the user is on blocks UDP 4501 (IPSec), and the client was not falling back to SSL."
+      fix:
+        - "Confirmed SSL fallback is enabled on the gateway"
+        - "Had user accept the hotel captive portal first and then reconnect"
+        - "Connection established over SSL"
+      summary: Guest network blocked IPSec and the captive portal was not accepted
+
+- id: wifi-office
+  category: network
+  subcategory: wireless
+  group: Network Operations
+  ci: [Corp-WiFi (802.1X), Cisco Meraki MR46]
+  priority: [3, 3, 4]
+  short:
+    - Can't connect to office Wi-Fi
+    - Laptop won't join Corp-WiFi
+    - Wi-Fi says 'can't connect to this network' in the office
+  describe:
+    - Since this morning my laptop won't connect to the office Wi-Fi at {site}. Phone connects fine.
+    - When I try to join Corp-WiFi it asks for a password over and over then says it can't connect.
+  vague:
+    - no internet at office
+    - wifi broken
+  checks:
+    - Other users on the same floor at {site} are connected. Not an access point problem.
+    - Forgot the network and rejoined. Same result.
+  causes:
+    - id: radius-cert
+      hint:
+        - "My laptop is quite old."
+      found:
+        - "NPS logs show the laptop's 802.1X certificate was revoked when the device was re-imaged. Device has no valid cert to present."
+      fix:
+        - "Connected laptop by cable"
+        - "Ran certutil -pulse to enroll a new device certificate"
+        - "Removed and re-added the Corp-WiFi profile via Intune sync"
+        - "Wi-Fi connected"
+      summary: Device certificate for 802.1X authentication was missing after re-imaging
+    - id: mac-randomisation
+      hint: []
+      found:
+        - "Laptop has random hardware addresses enabled for Corp-WiFi, so the MAC doesn't match the registered device and NAC puts it in quarantine VLAN."
+      fix:
+        - "Turned off random hardware addresses for Corp-WiFi in Windows settings"
+        - "Reconnected"
+        - "Confirmed device lands on the corporate VLAN"
+      summary: Random MAC address made network access control quarantine the device
+
+- id: outlook-profile
+  category: email
+  subcategory: outlook
+  group: Messaging
+  ci: [Microsoft Outlook (Microsoft 365), Exchange Online]
+  priority: [3, 2, 3]
+  short:
+    - Outlook stuck on 'Loading Profile'
+    - Outlook won't open
+    - Outlook not opening since this morning
+  describe:
+    - Outlook hangs on the splash screen saying 'Loading Profile' and never opens. Webmail works.
+    - I can't open Outlook. It just freezes on startup. I've restarted twice.
+    - Outlook won't start properly on my laptop. Email in the browser works fine.
+  vague:
+    - email not working
+    - outlook broken again
+  checks:
+    - User can log in to Outlook on the web, so mailbox and licence are fine.
+    - Started Outlook in safe mode (outlook.exe /safe). Still hangs, so it's not an add-in.
+    - Ran Microsoft Support and Recovery Assistant. No clear result.
+  causes:
+    - id: corrupt-ost
+      hint:
+        - "Laptop ran out of battery while Outlook was open yesterday."
+      found:
+        - "The OST file is {n} GB and scanpst reports errors. Corrupted offline cache after an unclean shutdown."
+      fix:
+        - "Closed Outlook"
+        - "Renamed the .ost file in %localappdata%\\Microsoft\\Outlook"
+        - "Restarted Outlook to rebuild the cache"
+        - "Waited for mailbox to resync"
+      summary: Corrupted OST (offline cache) file after an unclean shutdown
+    - id: corrupt-profile
+      hint: []
+      found:
+        - "Creating a new test profile in Control Panel > Mail opens Outlook fine. Existing profile is corrupted."
+      fix:
+        - "Created a new Outlook profile via Control Panel > Mail > Show Profiles"
+        - "Set it as default"
+        - "Re-added the shared mailboxes the user had"
+        - "Removed the old profile"
+      summary: Corrupted Outlook profile
+    - id: stale-token
+      hint:
+        - "It keeps popping up a password box. This started after I changed my password."
+      found:
+        - "Credential Manager has stale MicrosoftOffice16 tokens from before the password change. Modern auth keeps failing silently."
+      fix:
+        - "Removed MicrosoftOffice16 entries from Windows Credential Manager"
+        - "Signed out of Office apps and back in"
+        - "Outlook opened and stopped prompting"
+      summary: Stale cached Office credentials after a password change
+
+- id: outlook-search
+  category: email
+  subcategory: outlook
+  group: Messaging
+  ci: [Microsoft Outlook (Microsoft 365)]
+  priority: [4, 3, 4]
+  short:
+    - Outlook search not returning results
+    - Can't search emails in Outlook
+    - Outlook search only shows old emails
+  describe:
+    - When I search in Outlook it says 'no results' even for emails I can see in my inbox.
+    - Search in Outlook only finds emails older than a few months. Recent ones don't show up.
+  vague:
+    - cant find my emails
+  checks:
+    - Search works in Outlook on the web, so the mailbox itself is fine.
+    - Checked that search scope is set to 'All Mailboxes'. It is.
+  causes:
+    - id: index-broken
+      hint: []
+      found:
+        - "Indexing Options shows Outlook items stuck at 0 remaining with indexing paused. Windows Search index is corrupted."
+      fix:
+        - "Opened Indexing Options > Advanced > Rebuild"
+        - "Made sure Microsoft Outlook is checked as an indexed location"
+        - "Left laptop on overnight to finish indexing"
+        - "Search returns results"
+      summary: Corrupted Windows Search index
+    - id: cached-mode-window
+      hint:
+        - "I only care about recent emails really."
+      found:
+        - "Cached Exchange Mode is set to keep only 3 months offline, and the search defaults to local cache. Older mail isn't searched locally; recent mail not indexed yet."
+      fix:
+        - "Set the cached mode slider to 1 year"
+        - "Restarted Outlook and let it sync"
+        - "Showed user 'More results from server' at the bottom of search"
+      summary: Cached Exchange Mode window too small and search scope limited to local cache
+
+- id: mailbox-full
+  category: email
+  subcategory: mailbox
+  group: Messaging
+  ci: [Exchange Online]
+  priority: [3, 4]
+  short:
+    - Mailbox full, can't send emails
+    - Getting 'mailbox almost full' warnings
+    - Emails bouncing back - mailbox quota
+  describe:
+    - I keep getting a message that my mailbox is full and now I can't send anything.
+    - People are telling me their emails to me are bouncing. I think my mailbox is over the limit.
+  vague:
+    - email stopped sending
+  checks:
+    - Confirmed in Exchange admin that the mailbox is at {n} GB of a 50 GB quota.
+  causes:
+    - id: no-archive
+      hint:
+        - "I never delete anything, I need it all for audits."
+      found:
+        - "Online archive is not enabled for this mailbox, and there is no retention policy moving old mail."
+      fix:
+        - "Enabled the online archive for the mailbox"
+        - "Applied the default 2-year archive policy"
+        - "Ran Start-ManagedFolderAssistant to start moving mail"
+        - "Confirmed mailbox size dropping"
+      summary: Online archive not enabled, so all mail stayed in the primary mailbox
+    - id: recoverable-items
+      hint: []
+      found:
+        - "Most of the space is in Recoverable Items (deleted items held by a litigation hold that was removed months ago)."
+      fix:
+        - "Confirmed with Legal that the hold is no longer needed"
+        - "Removed the leftover hold and ran the managed folder assistant"
+        - "Mailbox dropped well below quota"
+      summary: Recoverable Items folder filled up from an old litigation hold
+
+- id: shared-mailbox
+  category: email
+  subcategory: mailbox
+  group: Messaging
+  ci: [Exchange Online]
+  priority: [3, 4]
+  short:
+    - Can't see shared mailbox in Outlook
+    - Need access to team shared mailbox
+    - Shared mailbox disappeared from Outlook
+  describe:
+    - The {site} team shared mailbox is gone from my Outlook folder list. I need it to answer customers.
+    - I was added to the shared mailbox last week but it still doesn't show up in Outlook.
+  vague:
+    - missing folder in outlook
+  checks:
+    - Checked Outlook on the web; user can open the shared mailbox there via 'Open another mailbox'.
+  causes:
+    - id: no-permission
+      hint:
+        - "My manager said she requested it for me."
+      found:
+        - "User is not in the mailbox's Full Access permissions. The access request was approved but never fulfilled."
+      fix:
+        - "Granted Full Access and Send As on the shared mailbox per the approved request"
+        - "Waited for automapping (up to 60 minutes)"
+        - "Restarted Outlook and the mailbox appeared"
+      summary: Full Access permission was never granted after approval
+    - id: automapping-off
+      hint: []
+      found:
+        - "Permission was granted with automapping disabled, so Outlook doesn't add the mailbox automatically."
+      fix:
+        - "Removed and re-added Full Access with -AutoMapping $true"
+        - "Restarted Outlook"
+        - "Mailbox appears in folder list"
+      summary: Permission granted without automapping
+
+- id: mfa-new-phone
+  category: access
+  subcategory: mfa
+  group: Identity and Access
+  ci: [Microsoft Entra ID, Microsoft Authenticator]
+  priority: [2, 2, 3]
+  short:
+    - MFA not working, can't sign in
+    - Can't approve sign-in request
+    - Authenticator problem
+  describe:
+    - I can't complete the MFA step when I sign in, so I'm locked out of email and Teams.
+    - The sign-in asks me to approve on my phone but I can't. Can't work at all.
+    - Authenticator isn't letting me approve my sign-in any more.
+  vague:
+    - cant log in
+    - login not working
+  checks:
+    - Verified the user's identity by video call with their manager present, per the MFA reset procedure.
+  causes:
+    - id: new-device
+      hint:
+        - "I got a new phone over the weekend and didn't move the authenticator app."
+      found:
+        - "Only registered method is Authenticator on the old device. User has no backup method."
+      fix:
+        - "Verified identity per procedure"
+        - "Issued a Temporary Access Pass valid for 1 hour"
+        - "User registered Authenticator on the new phone at aka.ms/mysecurityinfo"
+        - "Asked user to add a second method as backup"
+      summary: MFA registered only on the old phone
+    - id: notifications-off
+      hint:
+        - "Same phone as before, but the push notification never shows up."
+      found:
+        - "Authenticator notifications are disabled at the OS level after a phone update. Number matching codes still work from the app."
+      fix:
+        - "Had user enable notifications for Authenticator in phone settings"
+        - "Removed and re-added the work account in the app"
+        - "Test sign-in approved by push"
+      summary: Phone OS update turned off notifications for the Authenticator app
+
+- id: account-lockout
+  category: access
+  subcategory: active-directory
+  group: Identity and Access
+  ci: [Active Directory, Microsoft Entra ID]
+  priority: [2, 3]
+  short:
+    - Account keeps getting locked out
+    - Locked out again
+    - My account locks every morning
+  describe:
+    - My account keeps locking. IT unlocked it yesterday and it was locked again by lunch.
+    - I can't log into my laptop. It says the account is locked. Third time this week.
+  vague:
+    - cant login to anything
+  checks:
+    - Unlocked the account. Will check the lockout source.
+    - Confirmed user is typing the correct current password.
+  causes:
+    - id: phone-old-password
+      hint:
+        - "I changed my password on Monday."
+      found:
+        - "Lockout source in the DC security log (event 4740) is the Exchange ActiveSync endpoint. User's personal phone still has the old password for mail."
+      fix:
+        - "Asked user to update the password in their phone mail app"
+        - "Unlocked the account"
+        - "Monitored for 24 hours with no new lockouts"
+      summary: Phone mail app retrying with the old password
+    - id: mapped-drive-creds
+      hint: []
+      found:
+        - "Event 4740 points to the user's own laptop. Credential Manager has saved old credentials for a mapped drive that keep being retried."
+      fix:
+        - "Removed stale entries from Windows Credential Manager"
+        - "Remapped the drive with current credentials"
+        - "Unlocked account"
+        - "No further lockouts"
+      summary: Stale saved credentials for a mapped drive
+    - id: disconnected-session
+      hint:
+        - "I used a jump server last week."
+      found:
+        - "Lockout source is a server where the user left a disconnected RDP session from before the password change."
+      fix:
+        - "Logged off the user's disconnected session on the server"
+        - "Unlocked the account"
+        - "Advised user to sign out of RDP sessions instead of closing the window"
+      summary: Old disconnected remote desktop session using the previous password
+
+- id: password-expired-remote
+  category: access
+  subcategory: active-directory
+  group: Service Desk
+  ci: [Active Directory, Windows 11]
+  priority: [2, 3]
+  short:
+    - Password expired while working remotely
+    - Can't change my expired password from home
+    - Laptop still wants old password
+  describe:
+    - My password expired and I changed it on the web portal but my laptop still only accepts the old one.
+    - Working from home and my password expired. I can't log into Windows with the new one.
+  vague:
+    - password problem
+  checks:
+    - Confirmed new password works on the web portal. Account is healthy in AD.
+  causes:
+    - id: cached-credentials
+      hint:
+        - "I'm never in the office."
+      found:
+        - "Laptop only has cached credentials and hasn't contacted a domain controller since the change."
+      fix:
+        - "Had user log in with the old password"
+        - "Connected VPN"
+        - "Locked and unlocked the screen with the new password to update the cache"
+        - "Logged out and in to confirm"
+      summary: Windows cached credentials not updated because the laptop could not reach a domain controller
+    - id: no-prelogon-vpn
+      hint: []
+      found:
+        - "User can't get past the login screen at all. Pre-logon VPN is not installed on this laptop."
+      fix:
+        - "Enabled pre-logon VPN for the device"
+        - "Had user sign in through the 'Other user' network sign-in option"
+        - "New password accepted and cached"
+      summary: Pre-logon VPN not available, so the new password could not be validated at sign-in
+
+- id: printer-queue
+  category: hardware
+  subcategory: printer
+  group: Desktop Support
+  ci: [PaperCut MF, HP LaserJet M608]
+  priority: [4, 3, 4]
+  short:
+    - Print jobs stuck in queue
+    - Printer not printing, jobs pending
+    - Can't print to the {site} printer
+  describe:
+    - I sent a document to the printer on the 3rd floor at {site} and it just sits in the queue. Nothing comes out.
+    - Nobody on our floor can print. The queue has lots of jobs in it.
+  vague:
+    - printer broken
+    - cant print
+  checks:
+    - Printer shows ready on its panel, no paper jam, toner ok.
+    - Pinged the printer from the print server. It responds.
+  causes:
+    - id: spooler-stuck
+      hint:
+        - "It worked this morning."
+      found:
+        - "One large corrupted PDF job at the top of the queue is blocking everything behind it. Spooler on the print server is hung on it."
+      fix:
+        - "Deleted the stuck job"
+        - "Restarted the Print Spooler service on the print server"
+        - "Released the remaining jobs"
+        - "Confirmed printing on the floor"
+      summary: A corrupted job blocked the print server queue
+    - id: printer-ip-changed
+      hint:
+        - "Facilities moved the printer last week."
+      found:
+        - "Printer got a new IP from DHCP after the move. The port on the print server still points to the old address."
+      fix:
+        - "Created a DHCP reservation for the printer"
+        - "Updated the TCP/IP port on the print server"
+        - "Printed a test page"
+      summary: Printer IP changed after a move and the print server port was out of date
+    - id: papercut-hold
+      hint: []
+      found:
+        - "Jobs are held in PaperCut waiting for release. User's badge is not linked to their PaperCut account."
+      fix:
+        - "Linked the user's badge ID to their PaperCut account"
+        - "Showed user how to release jobs at the device"
+        - "Jobs printed"
+      summary: Badge not linked in PaperCut, so held jobs could not be released
+
+- id: printer-driver
+  category: hardware
+  subcategory: printer
+  group: Desktop Support
+  ci: [HP Universal Print Driver, Windows 11]
+  priority: [4]
+  short:
+    - Printouts come out garbled
+    - Printer prints random symbols
+    - Can't add the office printer
+  describe:
+    - Printing to the {site} printer doesn't work properly from my laptop. Others are fine.
+    - I can't print correctly to the printer on my floor at {site}.
+  vague:
+    - printing weird
+  checks:
+    - Printed a test page from the device panel. Looks normal, so hardware is fine.
+  causes:
+    - id: wrong-driver
+      hint: []
+      found:
+        - "Laptop picked up a generic PCL driver instead of the HP Universal driver from the print server."
+      fix:
+        - "Removed the printer and the generic driver from Print Management"
+        - "Re-added the printer from the print server to pull the correct driver"
+        - "Test print correct"
+      summary: Wrong generic printer driver installed
+    - id: point-and-print
+      hint:
+        - "It started after Windows updates."
+      found:
+        - "Point and Print restrictions block driver installs for non-admins after the PrintNightmare hardening update."
+      fix:
+        - "Added the driver to the approved package list deployed by Intune"
+        - "Synced the device"
+        - "Printer installed without admin rights"
+      summary: Security update blocked printer driver install for standard users
+
+- id: sap-logon
+  category: software
+  subcategory: erp
+  group: SAP Basis
+  ci: [SAP GUI 8.0, SAP S/4HANA PRD]
+  priority: [2, 3, 2]
+  short:
+    - SAP GUI logon error
+    - Can't log in to SAP
+    - SAP login fails
+  describe:
+    - I can't log into SAP PRD. Other systems are fine.
+    - I can't log into SAP this morning and I have invoices to post today.
+  vague:
+    - sap down?
+  checks:
+    - Other users are logging into PRD normally. System is up.
+  causes:
+    - id: user-locked
+      hint:
+        - "I may have typed my password wrong a few times."
+      found:
+        - "SU01 shows the user locked due to incorrect logon attempts."
+      fix:
+        - "Unlocked the user in SU01"
+        - "Reset the initial password"
+        - "User logged in and set a new password"
+      summary: SAP user locked after too many wrong password attempts
+    - id: old-landscape
+      hint:
+        - "I'm using a new laptop and it says 'partner not reached'."
+      found:
+        - "The new laptop's SAP Logon has an old local landscape file pointing to the decommissioned message server."
+      fix:
+        - "Pointed SAP Logon to the central landscape XML on the file share"
+        - "Restarted SAP Logon"
+        - "Connected to PRD"
+      summary: Outdated local SAP landscape file pointing to an old message server
+    - id: sso-ticket
+      hint: []
+      found:
+        - "SNC single sign-on fails because the Kerberos ticket is stale after the password change."
+      fix:
+        - "Ran klist purge"
+        - "Locked and unlocked Windows to get a new ticket"
+        - "SSO logon to SAP works"
+      summary: Stale Kerberos ticket broke SAP single sign-on
+
+- id: sap-authorization
+  category: software
+  subcategory: erp
+  group: SAP Security
+  ci: [SAP S/4HANA PRD]
+  priority: [3, 3, 2]
+  short:
+    - SAP says I'm not authorized for transaction
+    - Missing SAP role for {app}
+    - No authorization for transaction ME21N
+  describe:
+    - "I get 'You are not authorized to use transaction' when I open ME21N. I need it for purchase orders."
+    - Moved to a new team and now I'm missing access in SAP that I need for month end.
+  vague:
+    - sap access issue
+  checks:
+    - Ran SU53 with the user to capture the failed authorization check.
+  causes:
+    - id: role-not-assigned
+      hint:
+        - "My manager approved the access request."
+      found:
+        - "SU53 shows missing object M_BEST_BSA. Role was approved in the access request but not provisioned."
+      fix:
+        - "Assigned the approved purchasing role in SU01"
+        - "Ran user comparison (PFUD)"
+        - "User can open the transaction"
+      summary: Approved SAP role was never provisioned
+    - id: role-expired
+      hint:
+        - "It worked last month."
+      found:
+        - "User's role assignment had an end date that passed on the 1st of the month."
+      fix:
+        - "Confirmed continued need with the manager"
+        - "Extended the role validity date"
+        - "Ran user comparison"
+        - "Access restored"
+      summary: SAP role assignment validity date expired
+
+- id: teams-audio
+  category: collaboration
+  subcategory: teams
+  group: Collaboration Services
+  ci: [Microsoft Teams, Jabra Evolve2 65]
+  priority: [3, 4, 3]
+  short:
+    - No audio in Teams calls
+    - People can't hear me in Teams
+    - Teams microphone not working
+  describe:
+    - Audio in Teams meetings isn't working with my headset. It works in other apps.
+    - Teams calls have audio problems every day. Very embarrassing in client meetings.
+    - My headset doesn't work properly in Teams calls since last week.
+  vague:
+    - teams issue
+  checks:
+    - Tested a Teams test call. Same problem.
+    - Checked Windows sound settings, correct device is selected as default.
+  causes:
+    - id: wrong-device
+      hint:
+        - "I have a docking station with speakers."
+      found:
+        - "Teams device settings are set to the dock's audio device, not the headset. Windows default doesn't apply in Teams."
+      fix:
+        - "Set the headset as speaker and microphone in Teams Settings > Devices"
+        - "Made a test call"
+        - "Audio works both ways"
+      summary: Teams was using the docking station audio device instead of the headset
+    - id: mic-privacy
+      hint:
+        - "Nobody can hear me. It started after a Windows update."
+      found:
+        - "Windows privacy setting 'Let desktop apps access your microphone' is off after the update."
+      fix:
+        - "Turned on microphone access for desktop apps in Privacy settings"
+        - "Restarted Teams"
+        - "Test call fine"
+      summary: Windows privacy settings blocked microphone access for desktop apps
+    - id: bluetooth-profile
+      hint:
+        - "I'm using a Bluetooth headset and the sound cuts out after a few minutes."
+      found:
+        - "Headset is connected over Bluetooth Hands-Free profile and switching profiles mid-call. The USB dongle isn't being used."
+      fix:
+        - "Unpaired the headset from laptop Bluetooth"
+        - "Plugged in the headset's USB dongle"
+        - "Updated headset firmware with Jabra Direct"
+        - "Audio stable"
+      summary: Headset connected over laptop Bluetooth instead of its USB dongle
+
+- id: teams-sign-in
+  category: collaboration
+  subcategory: teams
+  group: Collaboration Services
+  ci: [Microsoft Teams]
+  priority: [3, 2]
+  short:
+    - Teams won't sign in
+    - Teams stuck on white screen
+    - Teams error caa20002
+  describe:
+    - Teams shows a white screen and never loads. I've restarted my laptop.
+    - "Teams says 'We couldn't sign you in' with error code {n}. Outlook works."
+  vague:
+    - teams not loading
+  checks:
+    - Teams on the web works for the user. Account and licence are fine.
+  causes:
+    - id: cache
+      hint: []
+      found:
+        - "Teams cache in %localappdata%\\Packages\\MSTeams_8wekyb3d8bbwe is corrupted."
+      fix:
+        - "Quit Teams"
+        - "Cleared the Teams cache folder"
+        - "Restarted Teams and signed in"
+      summary: Corrupted Teams client cache
+    - id: wam-broken
+      hint:
+        - "Other Office apps also asked me to sign in again."
+      found:
+        - "Web Account Manager has a broken work account. dsregcmd /status shows AzureAdPrt NO."
+      fix:
+        - "Disconnected and reconnected the work account under Access work or school"
+        - "Rebooted"
+        - "dsregcmd shows AzureAdPrt YES"
+        - "Teams signs in"
+      summary: Broken device sign-in token (no Primary Refresh Token)
+
+- id: onedrive-sync
+  category: storage
+  subcategory: onedrive
+  group: Collaboration Services
+  ci: [OneDrive for Business]
+  priority: [3, 4]
+  short:
+    - OneDrive not syncing
+    - OneDrive sync problems
+    - Files have red X in OneDrive
+  describe:
+    - OneDrive has stopped syncing. Files I save on my laptop don't show up online.
+    - OneDrive shows errors and my files aren't the same online and on my laptop.
+  vague:
+    - files missing
+  checks:
+    - Signed into OneDrive web, recent files are not there, so the client isn't uploading.
+  causes:
+    - id: path-too-long
+      hint:
+        - "We have deep folder structures from the old file server."
+      found:
+        - "Sync errors show file paths over 400 characters and some file names with invalid characters."
+      fix:
+        - "Exported the list of problem files from the OneDrive activity center"
+        - "Shortened folder names with the user"
+        - "Renamed files with invalid characters"
+        - "Sync completed"
+      summary: File paths too long and invalid characters blocked sync
+    - id: two-editors
+      hint:
+        - "A colleague and I both edit the same Excel file and I get copies with my computer name in them."
+      found:
+        - "Excel file is being edited offline by two people. Office upload is off, so OneDrive can't merge and creates conflict copies."
+      fix:
+        - "Enabled 'Use Office applications to sync Office files' in OneDrive settings"
+        - "Merged the conflict copies with the user"
+        - "Advised to co-author from the SharePoint link"
+      summary: Office co-authoring sync disabled, causing conflict copies
+    - id: storage-full
+      hint: []
+      found:
+        - "OneDrive storage is at 100% of the 1 TB quota, mostly old video recordings."
+      fix:
+        - "Helped the user move recordings to the team's archive site"
+        - "Emptied OneDrive recycle bin"
+        - "Sync resumed"
+      summary: OneDrive storage quota full
+
+- id: sharepoint-access
+  category: storage
+  subcategory: sharepoint
+  group: Collaboration Services
+  ci: [SharePoint Online]
+  priority: [3, 4]
+  short:
+    - Access denied to SharePoint site
+    - Can't open team SharePoint
+    - SharePoint says I need permission
+  describe:
+    - "I get 'You need permission to access this item' when opening our project SharePoint site."
+    - Moved to the {site} team and can't open their SharePoint documents.
+  vague:
+    - cant open link
+  checks:
+    - Confirmed the site exists and other members can access it.
+  causes:
+    - id: not-member
+      hint:
+        - "I'm new on the team."
+      found:
+        - "User isn't in the site's Members group and the access request went to an owner who left the company."
+      fix:
+        - "Added a new site owner with the business"
+        - "Added the user to the Members group"
+        - "User can open the site"
+      summary: User not in the site members group and access requests went to a departed owner
+    - id: guest-link
+      hint:
+        - "I'm opening a link someone emailed me."
+      found:
+        - "Link was a 'specific people' sharing link created for a different account (user's personal email)."
+      fix:
+        - "Asked the sender to share again with the user's work account"
+        - "Link works"
+      summary: Sharing link issued to a different account
+
+- id: disk-full
+  category: hardware
+  subcategory: laptop
+  group: Desktop Support
+  ci: [Windows 11, Dell Latitude 7440]
+  priority: [3, 4]
+  short:
+    - C drive full
+    - Laptop says low disk space
+    - Can't save files - disk full
+  describe:
+    - My laptop keeps saying low disk space and now I can't save anything. C drive shows 0 bytes free.
+    - Laptop {device} is out of space. I don't have many files so not sure what's using it.
+  vague:
+    - laptop slow and full
+  checks:
+    - Ran Disk Cleanup with the user. Freed less than 1 GB.
+  causes:
+    - id: onedrive-local
+      hint: []
+      found:
+        - "WizTree shows OneDrive has all files set to 'always keep on this device'. {n} GB of team libraries downloaded."
+      fix:
+        - "Set OneDrive folders to 'Free up space' (online-only)"
+        - "Turned on Storage Sense for OneDrive"
+        - "{n} GB freed"
+      summary: OneDrive files kept locally instead of online-only
+    - id: temp-logs
+      hint:
+        - "I run data exports every day."
+      found:
+        - "C:\\Users\\...\\AppData\\Local\\Temp has {n} GB of old export files from a reporting tool."
+      fix:
+        - "Deleted the old temp exports"
+        - "Changed the tool's export path to a OneDrive folder"
+        - "Enabled Storage Sense temp cleanup"
+      summary: Reporting tool filled the temp folder with export files
+    - id: windows-old
+      hint:
+        - "We had a big Windows upgrade last month."
+      found:
+        - "Windows.old from the feature upgrade is still there, plus update cache."
+      fix:
+        - "Removed previous Windows installation and update cleanup via Settings > Storage > Temporary files"
+        - "Freed space"
+      summary: Leftover Windows.old and update files after an upgrade
+
+- id: bitlocker-recovery
+  category: security
+  subcategory: encryption
+  group: Desktop Support
+  ci: [BitLocker, Dell Latitude 7440]
+  priority: [2, 2, 1]
+  short:
+    - Laptop asking for BitLocker recovery key
+    - BitLocker recovery screen at startup
+    - Blue screen asking for recovery key
+  describe:
+    - My laptop {device} shows a blue screen asking for a BitLocker recovery key when it starts. I don't have one.
+    - Laptop won't boot, it asks for a 48 digit recovery key.
+  vague:
+    - laptop wont start
+  checks:
+    - Verified user's identity with a callback to their registered number.
+  causes:
+    - id: bios-update
+      hint:
+        - "There was an update installing last night."
+      found:
+        - "A BIOS/firmware update changed TPM measurements, which triggers recovery. Key is escrowed in Entra ID."
+      fix:
+        - "Gave user the recovery key from Entra ID device record"
+        - "Booted"
+        - "Suspended and resumed BitLocker protection so TPM reseals"
+        - "Rotated the recovery key"
+      summary: Firmware update changed TPM measurements and triggered BitLocker recovery
+    - id: dock-boot
+      hint:
+        - "It happens when I start the laptop on the docking station."
+      found:
+        - "Boot order changed to try USB-C network boot through the dock first, which changes PCR values."
+      fix:
+        - "Provided recovery key"
+        - "Removed network boot from the BIOS boot order"
+        - "Suspended and resumed BitLocker"
+        - "Rotated the recovery key"
+      summary: Docking station changed the boot path and triggered BitLocker recovery
+
+- id: laptop-dock
+  category: hardware
+  subcategory: docking
+  group: Desktop Support
+  ci: [Dell WD19S dock, Dell Latitude 7440]
+  priority: [4, 3]
+  short:
+    - Laptop won't work with docking station
+    - Dock not detecting monitors
+    - USB devices on dock not working
+  describe:
+    - When I plug my laptop into the dock at {site}, monitors stay black and keyboard doesn't work.
+    - Dock was fine last week, now nothing connected to it works. Laptop charges though.
+  vague:
+    - screens not working
+  checks:
+    - Tried another dock on the next desk. Same issue.
+  causes:
+    - id: dock-firmware
+      hint: []
+      found:
+        - "Dock firmware is very old and doesn't support the laptop's new Thunderbolt driver."
+      fix:
+        - "Updated dock firmware with Dell's WD19 firmware tool"
+        - "Updated Thunderbolt driver"
+        - "Reconnected and all devices work"
+      summary: Outdated dock firmware incompatible with the laptop's driver
+    - id: thunderbolt-security
+      hint:
+        - "After a BIOS update."
+      found:
+        - "BIOS update reset Thunderbolt security level, and the dock isn't approved."
+      fix:
+        - "Approved the dock in Thunderbolt Control Center"
+        - "Set Thunderbolt security to user authorization per standard"
+        - "Dock works"
+      summary: Thunderbolt security reset blocked the dock
+
+- id: laptop-slow
+  category: hardware
+  subcategory: laptop
+  group: Desktop Support
+  ci: [Windows 11, Lenovo ThinkPad T14]
+  priority: [4, 3, 4]
+  short:
+    - Laptop very slow
+    - Computer freezing and taking forever
+    - Laptop fan loud and everything is slow
+  describe:
+    - My laptop {device} is really slow. It takes minutes to open Excel and freezes during meetings.
+    - Everything is slow since last week. Fan is always on.
+  vague:
+    - computer slow
+    - pc rubbish
+  checks:
+    - Ran a malware scan with Defender. Clean.
+    - Checked uptime. It had been running {n} days, rebooted. Slightly better.
+  causes:
+    - id: low-ram
+      hint:
+        - "I keep lots of browser tabs and Teams open."
+      found:
+        - "Task Manager shows memory at 98% constantly. Laptop has only 8 GB RAM, below the current standard for this role."
+      fix:
+        - "Raised a hardware request for a 16 GB RAM upgrade"
+        - "Installed the RAM"
+        - "Memory pressure normal and performance good"
+      summary: Not enough RAM for the user's workload
+    - id: thermal
+      hint:
+        - "It's worse when the laptop is on my lap."
+      found:
+        - "CPU is thermal throttling at 95C. Fan vents are clogged with dust."
+      fix:
+        - "Cleaned fan and vents with compressed air"
+        - "Updated BIOS and thermal management driver"
+        - "Temperatures normal under load"
+      summary: Dust caused overheating and CPU throttling
+    - id: indexer-loop
+      hint: []
+      found:
+        - "SearchIndexer.exe using 40% CPU continuously, stuck re-indexing a large PST file."
+      fix:
+        - "Excluded the archive PST folder from indexing"
+        - "Rebuilt the search index"
+        - "CPU back to normal"
+      summary: Windows Search indexer stuck in a loop on a large PST file
+
+- id: external-monitor
+  category: hardware
+  subcategory: display
+  group: Desktop Support
+  ci: [Dell P2723DE monitor]
+  priority: [4]
+  short:
+    - External monitor not detected
+    - Second screen flickering
+    - Monitor says no signal
+  describe:
+    - My second monitor says 'no signal' even though the cable is plugged in.
+    - The external screen flickers every few seconds and goes black.
+  vague:
+    - monitor problem
+  checks:
+    - Swapped the monitor with a colleague's. Same problem on my desk.
+  causes:
+    - id: cable
+      hint: []
+      found:
+        - "USB-C cable is a charging-only cable without DisplayPort alt mode."
+      fix:
+        - "Replaced with a certified USB-C video cable"
+        - "Monitor detected at correct resolution"
+      summary: USB-C cable did not support video
+    - id: graphics-driver
+      hint:
+        - "It started after updates."
+      found:
+        - "Intel graphics driver from Windows Update is causing link training failures. Known issue."
+      fix:
+        - "Rolled back to the OEM graphics driver"
+        - "Paused that driver update in Intune"
+        - "Monitor stable"
+      summary: Faulty graphics driver update
+
+- id: jira-permission
+  category: software
+  subcategory: devtools
+  group: Application Support
+  ci: [Jira Cloud, Confluence Cloud]
+  priority: [4, 3]
+  short:
+    - No permission to create issues in Jira project
+    - Jira board not visible
+    - Can't edit Confluence page
+  describe:
+    - I'm missing access in Jira for the {app} project and can't do my work.
+    - I joined the team and Jira isn't showing me what my colleagues see.
+  vague:
+    - jira access
+  checks:
+    - Confirmed user has a Jira licence and can log in.
+  causes:
+    - id: group-missing
+      hint:
+        - "I'm new. The Create button doesn't offer that project."
+      found:
+        - "User isn't in the project's developers group, which grants Create Issues in the permission scheme."
+      fix:
+        - "Added user to the project developers group per manager approval"
+        - "Asked user to refresh"
+        - "Can create issues"
+      summary: User missing from the project's developers group
+    - id: board-filter
+      hint: []
+      found:
+        - "Board filter is shared only with the old team group. User has project access but not the filter."
+      fix:
+        - "Updated the board filter sharing to the project role"
+        - "Board visible"
+      summary: Board filter not shared with the user's group
+
+- id: software-install
+  category: software
+  subcategory: install
+  group: Desktop Support
+  ci: [Intune Company Portal]
+  priority: [4, 4, 3]
+  short:
+    - Software install fails from Company Portal
+    - Can't install {app}
+    - Company Portal install stuck at pending
+  describe:
+    - I'm trying to install {app} from Company Portal but it says installation failed.
+    - App install has been on 'pending' for two days.
+  vague:
+    - need software
+  checks:
+    - Checked the app's assignment in Intune. User's group is assigned.
+  causes:
+    - id: ime-stuck
+      hint: []
+      found:
+        - "Intune Management Extension logs show the agent stuck since a failed earlier install."
+      fix:
+        - "Restarted the Microsoft Intune Management Extension service"
+        - "Triggered a sync from Company Portal"
+        - "App installed"
+      summary: Intune Management Extension agent stuck
+    - id: needs-approval
+      hint:
+        - "It's a paid app."
+      found:
+        - "App is licensed per user and requires a licence request. It's assigned as available only after approval."
+      fix:
+        - "Raised the licence request with the user's cost center"
+        - "Assigned licence after approval"
+        - "Installed"
+      summary: Licensed software needed approval before install
+    - id: disk-space
+      hint: []
+      found:
+        - "Install failing with error 0x80070070 (not enough disk space)."
+      fix:
+        - "Freed disk space with the user"
+        - "Retried install from Company Portal"
+        - "Installed"
+      summary: Not enough disk space for the install
+
+- id: windows-update
+  category: software
+  subcategory: os
+  group: Desktop Support
+  ci: [Windows 11 24H2]
+  priority: [4, 3]
+  short:
+    - Windows update keeps failing
+    - Update error 0x800f0922
+    - Laptop says it's missing important updates
+  describe:
+    - Windows Update fails every time with an error and tries again on restart.
+    - I get a compliance warning that my device is missing updates, but updates fail to install.
+  vague:
+    - laptop updating forever
+  checks:
+    - Ran the Windows Update troubleshooter. No fix.
+  causes:
+    - id: component-store
+      hint: []
+      found:
+        - "CBS log shows component store corruption."
+      fix:
+        - "Ran DISM /Online /Cleanup-Image /RestoreHealth"
+        - "Ran sfc /scannow"
+        - "Retried update successfully"
+      summary: Corrupted Windows component store
+    - id: recovery-partition
+      hint: []
+      found:
+        - "Update fails with 0x800f0922 because the recovery partition is too small for the new WinRE."
+      fix:
+        - "Resized the recovery partition per Microsoft KB guidance"
+        - "Installed the update successfully"
+      summary: Recovery partition too small for the update
+
+- id: sso-loop
+  category: access
+  subcategory: sso
+  group: Identity and Access
+  ci: [Okta, Microsoft Edge]
+  priority: [3, 2]
+  short:
+    - Login page keeps looping
+    - Stuck in a sign-in loop on {app}
+    - SSO keeps redirecting
+  describe:
+    - When I open {app} it goes to the login page, then back, then login again, forever.
+    - Single sign-on to {app} keeps redirecting me and never logs in. Works on my phone.
+  vague:
+    - website not working
+  checks:
+    - Same loop in Chrome and Edge.
+  causes:
+    - id: clock-skew
+      hint: []
+      found:
+        - "Laptop clock is {n} minutes off. SAML assertions are rejected as not yet valid."
+      fix:
+        - "Resynced time with w32tm /resync"
+        - "Fixed time zone setting"
+        - "SSO works"
+      summary: Laptop clock out of sync, so sign-in tokens were rejected
+    - id: third-party-cookies
+      hint:
+        - "I changed some privacy settings in my browser."
+      found:
+        - "Browser blocks third-party cookies needed by the identity provider's session."
+      fix:
+        - "Allowed cookies for the identity provider domains in browser settings"
+        - "Cleared site data"
+        - "Login works"
+      summary: Browser privacy settings blocked the identity provider cookies
+
+- id: drive-mapping
+  category: storage
+  subcategory: file-share
+  group: Desktop Support
+  ci: [Windows File Server FS01]
+  priority: [3, 4]
+  short:
+    - Network drive missing
+    - H drive disappeared
+    - Mapped drive shows red X
+  describe:
+    - My H drive is gone from File Explorer. I need files from it.
+    - Shared drive shows a red cross and says it's not accessible.
+  vague:
+    - my files are gone
+  checks:
+    - File server is up and other users can open the share.
+  causes:
+    - id: vpn-timing
+      hint:
+        - "I'm working from home."
+      found:
+        - "Drive mapping logon script runs before VPN connects, so mapping fails at startup."
+      fix:
+        - "Switched drive mapping to Intune policy that remaps when the network changes"
+        - "Reconnected VPN"
+        - "Drive available"
+      summary: Drive mapping ran before the VPN connected
+    - id: share-migrated
+      hint: []
+      found:
+        - "Share was migrated to the new file server last weekend. User's mapping still points to the old path."
+      fix:
+        - "Updated the mapping to the new DFS path"
+        - "Removed the old mapping"
+        - "Drive works"
+      summary: Share migrated but the mapped path was not updated
+
+- id: phishing-report
+  category: security
+  subcategory: email-security
+  group: Security Operations
+  ci: [Microsoft Defender for Office 365]
+  priority: [2, 2, 1]
+  short:
+    - Suspicious email received
+    - Possible phishing email
+    - Fake invoice email
+  describe:
+    - Got an email saying my mailbox will be shut down unless I log in. Looks fake.
+    - Received an email about a shared document from someone I don't know. I think it was phishing.
+  vague:
+    - weird email
+  checks:
+    - Pulled the message headers. Sender domain fails SPF and DKIM.
+  causes:
+    - id: reported-only
+      hint:
+        - "I did not click anything."
+      found:
+        - "User didn't interact with the email. Same message delivered to {n} other mailboxes."
+      fix:
+        - "Purged the message from all mailboxes with Threat Explorer"
+        - "Blocked the sender domain"
+        - "Thanked the user for reporting"
+      summary: Phishing campaign reported before anyone interacted with it
+    - id: credentials-entered
+      hint:
+        - "I typed my password on the page."
+      found:
+        - "User entered credentials on the phishing page. Sign-in logs show an attempt from an unfamiliar country blocked by MFA."
+      fix:
+        - "Reset the user's password and revoked all sessions"
+        - "Checked for new inbox rules and MFA methods (none)"
+        - "Purged the email tenant-wide"
+        - "Blocked the URL"
+      summary: User entered credentials on a phishing page; account secured before misuse
+
+- id: new-hire-access
+  category: access
+  subcategory: onboarding
+  group: Service Desk
+  ci: [Workday, Microsoft Entra ID]
+  priority: [2, 3]
+  short:
+    - New starter has no access
+    - New hire can't log in on first day
+    - Starter missing laptop and accounts
+  describe:
+    - New team member started today and can't log into anything. Their laptop arrived but the login fails.
+    - My new hire has a laptop but their account doesn't work.
+  vague:
+    - onboarding problem
+  checks:
+    - Checked HR feed. Worker record exists.
+  causes:
+    - id: hire-date-sync
+      hint: []
+      found:
+        - "Account was created but is disabled until start date, and the HR start date was moved forward without syncing."
+      fix:
+        - "Updated the start date in the HR system"
+        - "Forced a provisioning sync"
+        - "Account enabled"
+        - "Issued a temporary access pass for first sign-in"
+      summary: HR start date change didn't sync, so the account was still disabled
+    - id: wrong-template
+      hint: []
+      found:
+        - "Account created from the wrong role template, so no access groups or licences."
+      fix:
+        - "Applied the correct role template"
+        - "Assigned Microsoft 365 licence"
+        - "Account works"
+      summary: Account created from the wrong role template
+
+- id: excel-crash
+  category: software
+  subcategory: office
+  group: Desktop Support
+  ci: [Microsoft Excel (Microsoft 365)]
+  priority: [3, 4]
+  short:
+    - Excel crashes when opening files
+    - Excel not responding
+    - Excel closes by itself
+  describe:
+    - Excel freezes and closes whenever I open our monthly report workbook.
+    - Excel keeps crashing with 'Microsoft Excel has stopped working'.
+  vague:
+    - excel broken
+  checks:
+    - Repaired Office (quick repair). Didn't help.
+  causes:
+    - id: addin
+      hint: []
+      found:
+        - "Excel works in safe mode (excel /safe). A third-party COM add-in crashes on load."
+      fix:
+        - "Disabled the faulty COM add-in"
+        - "Updated the add-in to the latest version"
+        - "Re-enabled and confirmed no crash"
+      summary: Faulty COM add-in crashed Excel
+    - id: hardware-acceleration
+      hint:
+        - "It happens when I plug in my second monitor."
+      found:
+        - "Crash dumps point to the graphics driver. Excel hardware acceleration issue with mixed-DPI monitors."
+      fix:
+        - "Disabled hardware graphics acceleration in Excel options"
+        - "Updated graphics driver"
+        - "Stable"
+      summary: Graphics hardware acceleration crash
+    - id: huge-file
+      hint:
+        - "The file is shared with the whole finance team."
+      found:
+        - "Workbook has 1 million rows of formulas with volatile functions and broken external links."
+      fix:
+        - "Removed broken external links"
+        - "Converted volatile formulas to static values with the owner"
+        - "File opens in seconds"
+      summary: Workbook overloaded with volatile formulas and broken links
+
+- id: meeting-room
+  category: hardware
+  subcategory: meeting-room
+  group: Collaboration Services
+  ci: [Microsoft Teams Rooms, Logitech Rally]
+  priority: [2, 3]
+  short:
+    - Meeting room screen not working
+    - Can't join Teams meeting from room {site}
+    - Room camera not showing
+  describe:
+    - The big screen in meeting room {site} shows no input and the touch panel is frozen.
+    - Teams Rooms device in our meeting room won't join meetings. Big client meeting at 2pm.
+  vague:
+    - meeting room broken
+  checks:
+    - Power cycled the room console. Came back with the same issue.
+  causes:
+    - id: account-password
+      hint: []
+      found:
+        - "Room resource account password expired, so the Teams Rooms app is signed out."
+      fix:
+        - "Reset the room account password and set it to never expire per standard"
+        - "Signed the room device back in"
+        - "Joined a test meeting"
+      summary: Room account password expired
+    - id: hdmi-cec
+      hint: []
+      found:
+        - "Display input set to the wrong HDMI port after cleaning staff unplugged it."
+      fix:
+        - "Reseated the HDMI cable to the correct port"
+        - "Set the display input lock"
+        - "Room working"
+      summary: Display cable moved to the wrong input
+
+- id: bluetooth-peripherals
+  category: hardware
+  subcategory: peripherals
+  group: Desktop Support
+  ci: [Logitech MX Keys, Logitech MX Master 3]
+  priority: [4]
+  short:
+    - Wireless keyboard and mouse lagging
+    - Bluetooth mouse keeps disconnecting
+    - Keyboard typing delay
+  describe:
+    - My wireless mouse jumps around and keyboard misses letters.
+    - Bluetooth keyboard disconnects every few minutes.
+  vague:
+    - mouse broken
+  checks:
+    - Replaced batteries. No change.
+  causes:
+    - id: interference
+      hint:
+        - "The receiver is plugged into the back of the dock."
+      found:
+        - "USB receiver is behind the metal dock next to a USB 3 port, which causes 2.4 GHz interference."
+      fix:
+        - "Moved the receiver to a USB extension on the desk"
+        - "Lag gone"
+      summary: Wireless interference from USB 3 port and metal dock
+    - id: bt-power
+      hint: []
+      found:
+        - "Bluetooth radio power management turns it off when idle."
+      fix:
+        - "Disabled power saving on the Bluetooth adapter"
+        - "Updated Bluetooth driver"
+        - "Connection stable"
+      summary: Bluetooth power saving disconnected the devices
+
+- id: mobile-email
+  category: email
+  subcategory: mobile
+  group: Mobile Device Management
+  ci: [Outlook Mobile, Microsoft Intune]
+  priority: [3, 4]
+  short:
+    - Can't get work email on phone
+    - Outlook app says access blocked
+    - Phone email stopped working
+  describe:
+    - Outlook on my phone says my organization blocks access from this device.
+    - Work email stopped syncing on my phone yesterday.
+  vague:
+    - phone not working
+  checks:
+    - Checked mailbox. Healthy and receiving mail.
+  causes:
+    - id: not-enrolled
+      hint:
+        - "It's a new phone."
+      found:
+        - "Device is not enrolled in Intune app protection, conditional access blocks it."
+      fix:
+        - "Guided user to install Company Portal and sign in"
+        - "Device registered"
+        - "Outlook app protection applied"
+        - "Mail syncing"
+      summary: Phone not registered for Intune app protection
+    - id: os-too-old
+      hint: []
+      found:
+        - "Phone OS version is below the minimum allowed by compliance policy."
+      fix:
+        - "Asked user to update the phone OS"
+        - "Re-checked compliance"
+        - "Mail syncing"
+      summary: Phone OS below the minimum required version
+
+- id: salesforce-login
+  category: software
+  subcategory: crm
+  group: Application Support
+  ci: [Salesforce Sales Cloud]
+  priority: [3, 2]
+  short:
+    - Can't log in to Salesforce
+    - Salesforce login not working
+    - Locked out of Salesforce
+  describe:
+    - I can't get into Salesforce this morning. I have customer calls all day.
+    - Salesforce login fails for me. My colleagues can log in.
+  vague:
+    - crm down
+  checks:
+    - Salesforce trust site shows no incidents.
+  causes:
+    - id: frozen
+      hint:
+        - "It says my account is frozen. I changed teams recently."
+      found:
+        - "User was frozen by the admin during a role change cleanup."
+      fix:
+        - "Unfroze the user with manager confirmation"
+        - "Updated their role and profile"
+        - "Login works"
+      summary: Salesforce user frozen during a role change
+    - id: verification-email
+      hint: []
+      found:
+        - "Verification emails are quarantined by email security as bulk mail."
+      fix:
+        - "Released quarantined messages"
+        - "Added an allow rule for Salesforce verification sender"
+        - "User logged in"
+      summary: Salesforce verification emails quarantined
+
+- id: git-access
+  category: software
+  subcategory: devtools
+  group: DevOps Platform
+  ci: [GitHub Enterprise Cloud]
+  priority: [3, 4]
+  short:
+    - Can't push to GitHub repo
+    - Can't clone repository
+    - No access to GitHub org repo
+  describe:
+    - I can't push or clone the {app} repository from GitHub.
+    - Git access to our team repository isn't working for me.
+  vague:
+    - git broken
+  checks:
+    - User can log in to GitHub web.
+  causes:
+    - id: sso-key
+      hint: []
+      found:
+        - "SSH key isn't authorized for the org's SAML single sign-on after the SSO policy was enforced."
+      fix:
+        - "Had the user authorize the SSH key for SSO under GitHub settings > SSH keys > Configure SSO"
+        - "Push works"
+      summary: SSH key not authorized for the organization's single sign-on
+    - id: team-membership
+      hint:
+        - "I'm new."
+      found:
+        - "User isn't a member of the GitHub team that owns the repo."
+      fix:
+        - "Added user to the team after manager approval"
+        - "Repo visible and clone works"
+      summary: Not a member of the repository's team
+
+- id: citrix-vdi
+  category: software
+  subcategory: vdi
+  group: End User Computing
+  ci: [Citrix Workspace, Citrix Virtual Apps]
+  priority: [2, 3]
+  short:
+    - Citrix desktop won't launch
+    - Virtual desktop stuck on 'starting'
+    - Citrix app shows connection failed
+  describe:
+    - When I click my Citrix desktop it says starting and then nothing happens.
+    - Citrix shows 'Cannot start desktop'. I need it to access {app}.
+  vague:
+    - remote desktop not working
+  checks:
+    - Other users are launching desktops from the same delivery group.
+  causes:
+    - id: workspace-old
+      hint: []
+      found:
+        - "Citrix Workspace app on the laptop is very old and not supported by the gateway."
+      fix:
+        - "Upgraded Citrix Workspace app"
+        - "Reset Citrix Workspace"
+        - "Desktop launches"
+      summary: Outdated Citrix Workspace app
+    - id: profile-lock
+      hint:
+        - "It crashed yesterday."
+      found:
+        - "User profile is still locked from a crashed session on a VDA."
+      fix:
+        - "Logged off the stale session in Citrix Studio"
+        - "Reset the profile lock"
+        - "Desktop launches"
+      summary: Stale crashed session held a lock on the user profile
+
+- id: license-expired
+  category: software
+  subcategory: licensing
+  group: Software Asset Management
+  ci: [Adobe Acrobat Pro, Visio]
+  priority: [4, 3]
+  short:
+    - Acrobat says licence expired
+    - Software asking for activation
+    - Visio says unlicensed product
+  describe:
+    - Adobe Acrobat says my trial has expired and I can't edit PDFs.
+    - Visio shows 'Unlicensed product' at the top and features are disabled.
+  vague:
+    - app stopped working
+  checks:
+    - Confirmed the user had the app installed through Company Portal.
+  causes:
+    - id: licence-reclaimed
+      hint:
+        - "I haven't used it for a while."
+      found:
+        - "Licence was reclaimed in the 90-day unused licence cleanup."
+      fix:
+        - "Re-assigned a licence after manager approval"
+        - "Signed out and in to the app"
+        - "Licensed"
+      summary: Unused licence reclaimed by the cleanup process
+    - id: wrong-account
+      hint: []
+      found:
+        - "App is signed in with a personal Adobe ID instead of the company account."
+      fix:
+        - "Signed out of the personal ID"
+        - "Signed in with the company SSO account"
+        - "Licensed"
+      summary: App signed in with a personal account
+
+- id: browser-cert-error
+  category: network
+  subcategory: proxy
+  group: Network Security
+  ci: [Zscaler Client Connector]
+  priority: [3, 4]
+  short:
+    - Certificate errors on every website
+    - Browser says 'Your connection is not private'
+    - Websites showing security warning
+  describe:
+    - I get certificate errors since this morning.
+    - Connections to sites like {app} fail with 'NET::ERR_CERT_AUTHORITY_INVALID'.
+  vague:
+    - internet weird
+  checks:
+    - Other users are browsing normally.
+  causes:
+    - id: root-cert-missing
+      hint: []
+      found:
+        - "Proxy root CA used for SSL inspection is missing from the laptop's trusted root store."
+      fix:
+        - "Redeployed the inspection root certificate via Intune"
+        - "Restarted browsers"
+        - "Sites load without warnings"
+      summary: SSL inspection root certificate missing from the laptop
+    - id: tool-own-store
+      hint:
+        - "It's only in a developer tool, not the browser."
+      found:
+        - "The tool uses its own certificate store (Python/Node), which doesn't include the corporate CA."
+      fix:
+        - "Pointed the tool at the system certificate bundle using its CA environment variable"
+        - "Requests succeed"
+      summary: Developer tool used its own certificate store without the corporate CA
+
+- id: webcam
+  category: hardware
+  subcategory: peripherals
+  group: Desktop Support
+  ci: [Integrated webcam, Logitech C920]
+  priority: [4, 3]
+  short:
+    - Webcam not working in meetings
+    - Camera shows black screen
+    - No camera found
+  describe:
+    - My camera shows a black screen in Teams and in the Camera app.
+    - Teams says no camera found. I have a meeting in an hour.
+  vague:
+    - camera problem
+  checks:
+    - Checked Device Manager. Camera is listed.
+  causes:
+    - id: privacy-shutter
+      hint: []
+      found:
+        - "Physical privacy shutter on the laptop is closed (F9 toggle on this model)."
+      fix:
+        - "Showed user the privacy shutter key"
+        - "Camera working"
+      summary: Laptop privacy shutter closed
+    - id: camera-privacy
+      hint:
+        - "After Windows update."
+      found:
+        - "Camera access for desktop apps turned off in Windows privacy settings."
+      fix:
+        - "Turned on camera access for desktop apps"
+        - "Restarted Teams"
+        - "Camera works"
+      summary: Windows privacy settings blocked camera access

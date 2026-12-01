@@ -2,7 +2,7 @@
 
 AI copilot for IT support tickets. Resolve AI is a ServiceNow-style ticket portal with a built-in AI agent: when an engineer clicks **Ask AI** on a ticket, the agent searches past resolved tickets and work notes with retrieval-augmented generation (RAG), then suggests resolution steps and cites the ticket numbers it used (for example, "based on INC0010042 and INC0010107").
 
-> Status: early development. The project skeleton is in place. See the [roadmap](#roadmap).
+> Status: early development. The ticket portal works and has 2,000 synthetic tickets to search. See the [roadmap](#roadmap).
 
 ## Why
 
@@ -138,16 +138,35 @@ npm run dev
 
 - [x] **1. Skeleton:** monorepo, Docker Compose, health checks, ticket models, CI
 - [x] **2. Ticket CRUD:** create, list, update and resolve tickets, with work notes
-- [ ] **3. Synthetic data:** generate a realistic set of resolved IT tickets (no real company data)
-- [ ] **4. Embeddings + vector search:** embed tickets with Bedrock, index in Atlas Vector Search
-- [ ] **5. AI agent:** "Ask AI" endpoint and UI with cited suggestions
-- [ ] **6. Evaluation:** measure retrieval quality and answer accuracy on a held-out set
+- [x] **3. Synthetic data:** 2,000 realistic resolved IT tickets with hidden ground-truth labels, plus a held-out test set
+- [ ] **4. Similar-ticket search:** embeddings plus keyword (hybrid) search in Atlas Vector Search
+- [ ] **5. AI agent:** "Ask AI" endpoint and UI with cited fixes
+- [ ] **6. Production basics:** Redis caching, rate limits, auth, background worker, feedback loop
 - [ ] **7. Deploy:** AWS ECS with a GitHub Actions pipeline (test, build and push image, redeploy)
-- [ ] **8. Experiment:** compare RAG against a fine-tuned model, with measured results
+- [ ] **8. Evaluation and experiment:** measure retrieval and answer quality on the held-out set; compare RAG against a fine-tuned model
+- [ ] **9. ServiceNow (optional):** sync incidents with a ServiceNow developer instance
 
 ## Data
 
-All ticket data is synthetic or from public datasets. No real employer or customer data is used.
+All ticket data is synthetic. No real employer or customer data is used, and every person's name is made up by [Faker](https://faker.readthedocs.io/).
+
+**How it's made.** [`backend/seed/archetypes.yaml`](backend/seed/archetypes.yaml) is a catalogue of 40 common IT problems (VPN drops, Outlook profile corruption, MFA on a new phone, BitLocker recovery, SAP authorizations, ...), each with 2 to 4 root causes and the standard fix for each. The generator picks a problem and a root cause, then writes what the caller reported, 2 to 5 work notes showing the investigation (including dead ends), and resolution notes. Tickets are spread over 18 months of history.
+
+**Hidden labels.** Every synthetic ticket stores which problem and root cause it really is (`labels`). The API never returns them. They let us measure search quality automatically in step 8: a good search for a ticket returns past tickets with the same root cause.
+
+**Messy on purpose**, because real ticket data is: about 10% of descriptions are too vague to diagnose ("laptop broken"), some tickets only explain the cause in the last work note ("Fixed. See work notes."), and some incidents are reported by several people on the same morning.
+
+**Held-out test set.** [`evals/data/queries.jsonl`](evals/data/queries.jsonl) has 200 new tickets with their expected root cause. They use sentence templates that never appear in the 2,000 past tickets, so a test can't pass by matching copied text.
+
+```bash
+make seed            # generate 2,000 tickets and load them into MongoDB (replaces earlier synthetic ones)
+make seed-data       # only write backend/data/tickets.jsonl
+make queries         # regenerate the held-out test set
+```
+
+The output is deterministic: the same `SEED` always gives the same tickets.
+
+**Optional pass 2: paraphrase.** Template text is repetitive, which makes keyword search look better than it really is. `python -m seed.paraphrase data/tickets.jsonl data/tickets.paraphrased.jsonl` (from `backend/`) rewrites each ticket's text with a local LLM through [Ollama](https://ollama.com) (`ollama pull qwen2.5:7b`), keeping the facts and labels. Load the result with `python -m seed.load data/tickets.paraphrased.jsonl --replace`.
 
 ## License
 

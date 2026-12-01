@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     cors_origins: list[str] = ["http://localhost:3000"]
 
+    # Text generation model. "ollama" (local, free) or "fake" (tests). Bedrock comes in step 5.
+    llm_provider: str = "ollama"
+    ollama_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:7b"
+
 
 @lru_cache
 def get_settings() -> Settings:
