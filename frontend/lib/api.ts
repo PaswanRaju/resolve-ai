@@ -63,8 +63,17 @@ export type Source = {
   short_description: string;
   status: Status;
   cosine: number | null;
-  rrf_score: number;
+  rrf_score: number | null;
   cited: boolean;
+  via: "search" | "search_tickets" | "get_ticket";
+};
+export type AskMode = "pipeline" | "agent";
+export type ToolCallLog = {
+  name: string;
+  arguments: Record<string, unknown>;
+  result_count: number | null;
+  is_error: boolean;
+  ms: number;
 };
 export type Suggestion = {
   id: string;
@@ -79,6 +88,9 @@ export type Suggestion = {
   prompt_version: string;
   usage: { input_tokens: number; output_tokens: number; cost_usd: number };
   timings: { search_ms: number; llm_ms: number; total_ms: number };
+  mode: AskMode;
+  tool_calls: ToolCallLog[];
+  llm_calls: number;
   created_at: string;
 };
 export type SuggestionList = { items: Suggestion[] };
@@ -95,7 +107,8 @@ export class ApiError extends Error {
   }
 }
 
-const BASE = process.env.BACKEND_URL ?? "http://localhost:8000";
+export const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:8000";
+const BASE = BACKEND_URL;
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {

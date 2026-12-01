@@ -145,3 +145,8 @@ tr:last-child td { border-bottom: 0; }
 .sources .pill { margin-left: 6px; }
 details { margin: 12px 0 8px; }
 button:disabled { opacity: 0.6; cursor: wait; }
+.ask-controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.ask-controls label { display: flex; align-items: center; gap: 4px; }
+.ask-controls input[type="checkbox"] { width: auto; }
+.progress { list-style: none; padding: 0; margin: 8px 0; }
+.progress li { padding: 2px 0; }

@@ -91,7 +91,7 @@ Interactive docs at http://localhost:8000/docs once the backend is running.
 | `POST` | `/tickets/{number}/work-notes` | Add a work note |
 | `POST` | `/tickets/{number}/resolve` | Resolve with resolution notes (at least 10 characters) |
 | `GET` | `/tickets/{number}/similar` | The most similar resolved tickets. `k` (default 5), `mode`: `hybrid`, `vector` or `keyword` |
-| `POST` | `/tickets/{number}/ask` | **Ask AI**: suggested fix steps, each citing the similar resolved tickets it came from |
+| `POST` | `/tickets/{number}/ask` | **Ask AI**: suggested fix steps, each citing the similar resolved tickets it came from. `mode`: `pipeline` (default) or `agent`; `stream=true` for Server-Sent Events progress |
 | `GET` | `/tickets/{number}/suggestions` | Earlier Ask AI answers for a ticket, newest first |
 | `POST` | `/search` | Free-text search over resolved tickets: `{"q": "GP keeps kicking me out", "k": 10, "mode": "hybrid"}` |
 | `GET` | `/health`, `/health/ready` | Liveness, and readiness (MongoDB + Redis reachable, search indexes built) |
@@ -149,7 +149,7 @@ npm run dev
 - [x] **3. Synthetic data:** 2,000 realistic resolved IT tickets with hidden ground-truth labels, plus a held-out test set
 - [x] **4. Similar-ticket search:** embeddings plus keyword (hybrid) search in Atlas Vector Search
 - [x] **5. Ask AI (v1 pipeline):** "Ask AI" endpoint and UI with cited fixes, citation check, Claude on Bedrock or a local model
-- [ ] **5b. Agent loop and streaming:** the model can search again with read-only tools; answers stream to the UI
+- [x] **5b. Agent loop and streaming:** the model can search again with read-only tools; progress streams to the UI
 - [ ] **6. Production basics:** Redis caching, rate limits, auth, background worker, feedback loop
 - [ ] **7. Deploy:** AWS ECS with a GitHub Actions pipeline (test, build and push image, redeploy)
 - [ ] **8. Evaluation and experiment:** measure retrieval and answer quality on the held-out set; compare RAG against a fine-tuned model
@@ -218,7 +218,19 @@ How it works (`backend/app/ai/agent.py`):
 5. **No good match:** if the closest past ticket's cosine similarity is under `ASK_MIN_SIMILARITY` (0.70 for now, to be tuned in step 8), the model is told the matches are weak, and the answer is marked as general advice.
 6. Every answer is saved in the `ai_suggestions` collection with the retrieved tickets and scores, model, prompt version, tokens, estimated cost and timings.
 
-**Prompt injection:** ticket text is written by users, so it goes inside tags with `<` and `>` escaped, and the system prompt says it is data, not instructions. The model has no tools and nothing is written to a ticket unless an engineer clicks **Copy to work note** and adds it themselves.
+**Agent mode** (tick *Let it search further* in the UI, or `?mode=agent`): same start, but the model may also call three read-only tools before answering, at most 4 calls in total (`backend/app/ai/tools.py`):
+
+| Tool | What it does |
+| --- | --- |
+| `search_tickets(query)` | Hybrid search again with the model's own query, for example an error code it spotted |
+| `get_ticket(number)` | Read one ticket in full (work notes, resolution) |
+| `list_recent_incidents(category, days)` | Tickets opened in the last few days in a category, to spot an outage |
+
+After the 4th tool call the next turn has tools switched off, so the loop always ends (at most 6 model calls). Tickets the tools returned can be cited too; open tickets from `list_recent_incidents` can be mentioned but not cited. Step 8 measures whether the agent beats the one-call pipeline.
+
+**Streaming:** with `stream=true` the backend sends Server-Sent Events (`status`, `tool`, `tool_result`, then `suggestion` or `error`). The browser reads them through a Next.js route (`frontend/app/api/tickets/[number]/ask/route.ts`) that passes the stream through, so the backend stays private.
+
+**Prompt injection:** ticket text is written by users, so it goes inside tags with `<` and `>` escaped, and the system prompt says it is data, not instructions. The agent's tools only read data, tool results are escaped the same way, and nothing is written to a ticket unless an engineer clicks **Copy to work note** and adds it themselves.
 
 | `LLM_PROVIDER` | Model | Cost |
 | --- | --- | --- |
