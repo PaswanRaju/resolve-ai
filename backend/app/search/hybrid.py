@@ -131,10 +131,18 @@ async def keyword_search(
     return [d for d in docs if d["number"] != exclude][:limit]
 
 
-def _hit(doc: Mapping[str, Any], score: float, **ranks: int | None) -> SearchHit:
+def cosine_from_score(vector_search_score: float) -> float:
+    """Atlas reports cosine matches as (1 + cosine) / 2, so that scores fall between 0 and 1.
+    Undo that to get the plain cosine similarity back (1 = same direction, 0 = unrelated)."""
+    return 2 * vector_search_score - 1
+
+
+def _hit(
+    doc: Mapping[str, Any], score: float, cosine: float | None = None, **ranks: int | None
+) -> SearchHit:
     found_by = [SearchMode(name) for name in ("vector", "keyword") if ranks.get(f"{name}_rank")]
     fields = {k: v for k, v in doc.items() if k != "score"}
-    return SearchHit(**fields, score=score, found_by=found_by, **ranks)
+    return SearchHit(**fields, score=score, cosine=cosine, found_by=found_by, **ranks)
 
 
 async def search(
@@ -161,7 +169,10 @@ async def search(
 
     if mode == SearchMode.VECTOR:
         docs = await vectors(k)
-        return [_hit(d, d["score"], vector_rank=i) for i, d in enumerate(docs, start=1)]
+        return [
+            _hit(d, d["score"], cosine_from_score(d["score"]), vector_rank=i)
+            for i, d in enumerate(docs, start=1)
+        ]
 
     if mode == SearchMode.KEYWORD:
         docs = await keyword_search(collection, text, k, exclude)
@@ -172,6 +183,7 @@ async def search(
         vectors(depth), keyword_search(collection, text, depth, exclude)
     )
     vector_ranks = {d["number"]: i for i, d in enumerate(vector_docs, start=1)}
+    cosines = {d["number"]: cosine_from_score(d["score"]) for d in vector_docs}
     keyword_ranks = {d["number"]: i for i, d in enumerate(keyword_docs, start=1)}
     docs = {d["number"]: d for d in [*keyword_docs, *vector_docs]}
     fused = rrf({"vector": list(vector_ranks), "keyword": list(keyword_ranks)})
@@ -179,6 +191,7 @@ async def search(
         _hit(
             docs[number],
             score,
+            cosines.get(number),
             vector_rank=vector_ranks.get(number),
             keyword_rank=keyword_ranks.get(number),
         )

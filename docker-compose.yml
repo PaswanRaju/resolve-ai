@@ -21,6 +21,10 @@ services:
     environment:
       MONGO_URI: mongodb://mongo:27017/?directConnection=true
       REDIS_URL: redis://redis:6379/0
+      # Ollama runs on your computer, not in a container: reach it through the host.
+      OLLAMA_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # needed on Linux; Docker Desktop has it already
     depends_on:
       mongo:
         condition: service_healthy

@@ -31,6 +31,10 @@ class SearchHit(BaseModel):
     resolution_notes: str | None = None
     resolved_at: datetime | None = None
     score: float  # cosine score, BM25 score or RRF score, depending on the mode
+    # Plain cosine similarity to the query (-1 to 1), when the vector search found it.
+    # Unlike RRF scores, it means the same thing for every query, so Ask AI uses it to decide
+    # whether a match is good enough.
+    cosine: float | None = None
     found_by: list[SearchMode]  # which searches returned it: vector, keyword or both
     vector_rank: int | None = None  # 1 = best match in that list
     keyword_rank: int | None = None

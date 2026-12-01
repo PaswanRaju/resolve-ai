@@ -9,11 +9,14 @@ import {
   PRIORITIES,
   type SearchResults,
   STATUSES,
+  type Suggestion,
+  type SuggestionList,
   type Ticket,
 } from "@/lib/api";
 
 import { SearchHits } from "../../components/SearchHits";
 import { addWorkNote, resolveTicket, updateTicket } from "../actions";
+import { AskAiPanel } from "./AskAiPanel";
 
 export const dynamic = "force-dynamic";
 
@@ -37,10 +40,24 @@ async function loadSimilar(number: string): Promise<SearchResults | null> {
   }
 }
 
+// The latest Ask AI answer, so it's still there after a page reload. Optional, like search.
+async function loadLatestSuggestion(number: string): Promise<Suggestion | null> {
+  try {
+    const list = await api<SuggestionList>(`/tickets/${number}/suggestions?limit=1`);
+    return list.items[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export default async function TicketPage({ params }: Props) {
   const { number } = await params;
-  // Both requests run at the same time.
-  const [t, similar] = await Promise.all([loadTicket(number), loadSimilar(number)]);
+  // All three requests run at the same time.
+  const [t, similar, latest] = await Promise.all([
+    loadTicket(number),
+    loadSimilar(number),
+    loadLatestSuggestion(number),
+  ]);
   const closed = t.status === "closed";
   const resolved = t.status === "resolved";
 
@@ -82,6 +99,8 @@ export default async function TicketPage({ params }: Props) {
           </p>
         </section>
       )}
+
+      {!closed && !resolved && <AskAiPanel number={t.number} initial={latest} />}
 
       <section className="card">
         <h2>Similar resolved tickets</h2>
@@ -145,7 +164,13 @@ export default async function TicketPage({ params }: Props) {
         </ol>
         {!closed && (
           <form action={note} className="form">
-            <textarea name="body" required rows={3} placeholder="What did you check or try?" />
+            <textarea
+              id="work-note-body"
+              name="body"
+              required
+              rows={3}
+              placeholder="What did you check or try?"
+            />
             <div className="row">
               <input name="author" required placeholder="Your name" aria-label="Your name" />
               <button type="submit">Add work note</button>

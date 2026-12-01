@@ -15,10 +15,28 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     cors_origins: list[str] = ["http://localhost:3000"]
 
-    # Text generation model. "ollama" (local, free) or "fake" (tests). Bedrock comes in step 5.
+    # Text generation model (Ask AI, step 5). "bedrock" (Claude on AWS Bedrock), "ollama"
+    # (local, free) or "fake" (tests and CI).
     llm_provider: str = "ollama"
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
+    # Bedrock model IDs carry an "anthropic." prefix. Cheaper option: anthropic.claude-haiku-5-5.
+    bedrock_llm_model_id: str = "anthropic.claude-opus-5-5"
+    # If the main model declines (a safety refusal), the request is retried once on this one.
+    # Empty turns the fallback off.
+    bedrock_llm_fallback_model_id: str = "anthropic.claude-opus-4-8"
+    llm_effort: str = "low"  # how hard Claude thinks: low | medium | high | xhigh | max
+    llm_max_tokens: int = 8000  # includes thinking tokens; the answer itself is ~600
+    # Price per million tokens, for the cost estimate stored with each answer.
+    # Defaults are Anthropic's list prices for Claude Opus 5.5; Bedrock sets its own (check them).
+    llm_input_usd_per_mtok: float = 4.0
+    llm_output_usd_per_mtok: float = 20.0
+
+    # Ask AI: how many similar resolved tickets go into the prompt, and the cosine similarity
+    # below which we say "no good match" instead of guessing. 0.70 is a starting point for
+    # bge-small; step 8 tunes it on the held-out queries.
+    ask_top_k: int = 5
+    ask_min_similarity: float = 0.70
 
     # Embedding model (step 4). "local" (fastembed on CPU, free), "bedrock" (Titan, production)
     # or "fake" (tests). Vectors from different models can't be compared, so every ticket

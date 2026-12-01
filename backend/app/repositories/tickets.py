@@ -94,6 +94,14 @@ class TicketRepository:
         doc = await self.tickets.find_one({"number": number}, PUBLIC_FIELDS)
         return Ticket(**doc) if doc else None
 
+    async def get_many(self, numbers: Sequence[str]) -> list[Ticket]:
+        """Several tickets in one query, returned in the order of `numbers`."""
+        docs = {
+            doc["number"]: Ticket(**doc)
+            async for doc in self.tickets.find({"number": {"$in": list(numbers)}}, PUBLIC_FIELDS)
+        }
+        return [docs[n] for n in numbers if n in docs]
+
     async def get_problem(self, number: str) -> dict[str, Any] | None:
         """The problem fields of a ticket, plus its stored embedding and model if it has one."""
         fields = {"_id": 0, "number": 1, "embedding": 1, "embedding_model": 1}

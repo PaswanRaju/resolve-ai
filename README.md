@@ -91,6 +91,8 @@ Interactive docs at http://localhost:8000/docs once the backend is running.
 | `POST` | `/tickets/{number}/work-notes` | Add a work note |
 | `POST` | `/tickets/{number}/resolve` | Resolve with resolution notes (at least 10 characters) |
 | `GET` | `/tickets/{number}/similar` | The most similar resolved tickets. `k` (default 5), `mode`: `hybrid`, `vector` or `keyword` |
+| `POST` | `/tickets/{number}/ask` | **Ask AI**: suggested fix steps, each citing the similar resolved tickets it came from |
+| `GET` | `/tickets/{number}/suggestions` | Earlier Ask AI answers for a ticket, newest first |
 | `POST` | `/search` | Free-text search over resolved tickets: `{"q": "GP keeps kicking me out", "k": 10, "mode": "hybrid"}` |
 | `GET` | `/health`, `/health/ready` | Liveness, and readiness (MongoDB + Redis reachable, search indexes built) |
 
@@ -146,7 +148,8 @@ npm run dev
 - [x] **2. Ticket CRUD:** create, list, update and resolve tickets, with work notes
 - [x] **3. Synthetic data:** 2,000 realistic resolved IT tickets with hidden ground-truth labels, plus a held-out test set
 - [x] **4. Similar-ticket search:** embeddings plus keyword (hybrid) search in Atlas Vector Search
-- [ ] **5. AI agent:** "Ask AI" endpoint and UI with cited fixes
+- [x] **5. Ask AI (v1 pipeline):** "Ask AI" endpoint and UI with cited fixes, citation check, Claude on Bedrock or a local model
+- [ ] **5b. Agent loop and streaming:** the model can search again with read-only tools; answers stream to the UI
 - [ ] **6. Production basics:** Redis caching, rate limits, auth, background worker, feedback loop
 - [ ] **7. Deploy:** AWS ECS with a GitHub Actions pipeline (test, build and push image, redeploy)
 - [ ] **8. Evaluation and experiment:** measure retrieval and answer quality on the held-out set; compare RAG against a fine-tuned model
@@ -201,6 +204,29 @@ New tickets are embedded in the background. `make seed` embeds the synthetic tic
 | keyword | 55.5% | 65.0% | 56.5% | 0.608 | 4 ms |
 
 Vector search is approximate (HNSW), so the numbers move by about a point between runs, and latency depends on the CI machine (hybrid has been 22 to 58 ms). Hit@k: a correct ticket is in the top k. Precision@5: share of the top 5 that are correct. MRR: average of 1 / rank of the first correct result. Hybrid is the default because its top 5 are the most precise, which matters most for the AI agent in step 5; vector alone finds a correct ticket somewhere in the top 5 slightly more often. Step 8 revisits this on paraphrased data.
+
+## Ask AI
+
+On an open ticket, **Ask AI** suggests numbered fix steps. Each step links to the past tickets it came from, with a confidence level and a **Copy to work note** button.
+
+How it works (`backend/app/ai/agent.py`):
+
+1. Hybrid search finds the 5 most similar resolved tickets (the same search as above).
+2. Their descriptions, work notes and resolutions go into the prompt, each inside `<past_ticket>` tags, after the system prompt in [`backend/app/ai/prompts/ask_v1.md`](backend/app/ai/prompts/ask_v1.md).
+3. One model call returns JSON that follows a schema (structured outputs): `summary`, `steps[{text, citations}]`, `confidence`, `no_good_match`.
+4. **Citation check:** every cited ticket must be one that was retrieved. Invented numbers are removed from citations and from the text, and the answer gets a warning, so an invented ticket number never reaches the screen.
+5. **No good match:** if the closest past ticket's cosine similarity is under `ASK_MIN_SIMILARITY` (0.70 for now, to be tuned in step 8), the model is told the matches are weak, and the answer is marked as general advice.
+6. Every answer is saved in the `ai_suggestions` collection with the retrieved tickets and scores, model, prompt version, tokens, estimated cost and timings.
+
+**Prompt injection:** ticket text is written by users, so it goes inside tags with `<` and `>` escaped, and the system prompt says it is data, not instructions. The model has no tools and nothing is written to a ticket unless an engineer clicks **Copy to work note** and adds it themselves.
+
+| `LLM_PROVIDER` | Model | Cost |
+| --- | --- | --- |
+| `bedrock` | Claude on AWS Bedrock (`BEDROCK_LLM_MODEL_ID`, default `anthropic.claude-opus-5-5`; `anthropic.claude-haiku-5-5` is much cheaper), through Anthropic's Python SDK | per token, see Bedrock pricing |
+| `ollama` (default) | a local model, for example `qwen2.5:7b` | free |
+| `fake` | canned answers, for tests and CI | free |
+
+For Bedrock you need AWS credentials that allow `bedrock:InvokeModel` (in `.env` for local development, an IAM role when deployed) and Claude enabled in your account. If the main model declines to answer (a safety refusal), the request is retried once on `BEDROCK_LLM_FALLBACK_MODEL_ID`.
 
 ## License
 
