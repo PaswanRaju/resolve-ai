@@ -9,3 +9,6 @@ fastembed==0.9.1
 boto3==1.44.16
 # Ask AI (step 5): Anthropic's SDK; the [bedrock] extra adds the AWS Bedrock client
 anthropic[bedrock]==2.15.0
+# logins (step 6): Argon2 password hashing and JSON Web Tokens
+pwdlib[argon2]==0.4.2
+PyJWT==2.15.1

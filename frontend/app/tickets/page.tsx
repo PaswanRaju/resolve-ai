@@ -1,6 +1,7 @@
 import Link from "next/link";
 
 import { api, formatDate, label, STATUSES, type TicketList } from "@/lib/api";
+import { getSession, isStaff } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,10 @@ export default async function TicketsPage({ searchParams }: Props) {
   });
   if (status) params.set("status", status);
   if (q) params.set("q", q);
-  const data = await api<TicketList>(`/tickets?${params}`);
+  const [data, session] = await Promise.all([
+    api<TicketList>(`/tickets?${params}`),
+    getSession(),
+  ]);
 
   const pageLink = (n: number) => {
     const p = new URLSearchParams(params);
@@ -32,7 +36,7 @@ export default async function TicketsPage({ searchParams }: Props) {
   return (
     <main className="container wide">
       <div className="page-head">
-        <h1>Tickets</h1>
+        <h1>{isStaff(session) ? "Tickets" : "My tickets"}</h1>
         <Link className="button" href="/tickets/new">
           New ticket
         </Link>

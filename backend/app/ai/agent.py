@@ -17,6 +17,7 @@ does (`ask_ai`), so they can be unit tested without MongoDB.
 """
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -50,12 +51,16 @@ from app.ai.schemas import (
     Usage,
 )
 from app.ai.tools import RESOLVED, TOOLS, Seen, Toolbox
+from app.cache import Cache
 from app.config import Settings
 from app.models.search import SearchHit
 from app.models.ticket import Ticket
+from app.ratelimit import CostBreaker
 from app.repositories.suggestions import SuggestionRepository
 from app.repositories.tickets import TicketRepository
-from app.search.hybrid import problem_text, search
+from app.search.hybrid import cached_search, problem_text
+
+logger = logging.getLogger(__name__)
 
 PROMPTS = Path(__file__).parent / "prompts"
 PROMPT_VERSION = "ask_v1"
@@ -440,8 +445,17 @@ async def ask_ai(
     settings: Settings,
     mode: AskMode = AskMode.PIPELINE,
     emit: Emit = _no_emit,
+    cache: Cache | None = None,
+    breaker: CostBreaker | None = None,
+    fresh: bool = False,
 ) -> Suggestion:
-    """The whole thing for one ticket: retrieve, ask (pipeline or agent), check, store."""
+    """The whole thing for one ticket: retrieve, ask (pipeline or agent), check, store.
+
+    cache:   reuse an earlier answer when nothing that shaped it has changed (see app/cache.py).
+    breaker: refuse to call the model once today's AI budget is used up. Cached answers are
+             still served, because they cost nothing.
+    fresh:   skip the answer cache ("Ask again"); the new answer replaces the cached one.
+    """
     started = time.perf_counter()
     ticket = await tickets.get(number)
     problem = await tickets.get_problem(number)
@@ -453,13 +467,15 @@ async def ask_ai(
     stored = (
         problem.get("embedding") if problem.get("embedding_model") == embedder.model_id else None
     )
-    hits = await search(
+    hits = await cached_search(
+        cache,
         tickets.tickets,
         embedder,
         text=problem_text(problem),
         k=settings.ask_top_k,
         exclude=number,
         query_vector=stored,
+        ttl_s=settings.search_cache_ttl_s,
     )
     full = {t.number: t for t in await tickets.get_many([h.number for h in hits])}
     retrieved = [Retrieved(hit=h, ticket=full[h.number]) for h in hits if h.number in full]
@@ -472,6 +488,37 @@ async def ask_ai(
             "best_cosine": _best_cosine([r.hit.cosine for r in retrieved]),
         },
     )
+
+    # Everything that shapes the answer. If any of it changes, it's a different key.
+    prompt_version = AGENT_PROMPT_VERSION if mode == AskMode.AGENT else PROMPT_VERSION
+    key = [
+        llm.model_id,
+        prompt_version,
+        mode.value,
+        number,
+        ticket.model_dump(
+            mode="json",
+            include={
+                "short_description",
+                "description",
+                "category",
+                "subcategory",
+                "configuration_item",
+                "work_notes",
+            },
+        ),
+        [r.ticket.number for r in retrieved],
+    ]
+    # Redis keeps only the answer's id; MongoDB has the answer itself, with its latest feedback.
+    if cache is not None and not fresh and (cached_id := await cache.get("answer", key)):
+        if (earlier := await suggestions.get(cached_id)) is not None:
+            suggestion = earlier.model_copy(update={"cached": True})
+            await emit("status", {"message": "Found an answer from earlier (cached)"})
+            _log(suggestion, cached=True, total_ms=_ms(started))
+            return suggestion
+
+    if breaker is not None:
+        await breaker.check()  # raises BudgetExceeded once today's budget is used up
     await emit("status", {"message": f"Asking {llm.model_id}"})
 
     if mode == AskMode.AGENT:
@@ -479,5 +526,37 @@ async def ask_ai(
         suggestion = await agent_suggest(llm, ticket, retrieved, toolbox, settings, search_ms, emit)
     else:
         suggestion = await suggest(llm, ticket, retrieved, settings, search_ms)
+    if breaker is not None:
+        await breaker.add(suggestion.usage.cost_usd)
     await suggestions.add(suggestion)
+    if cache is not None:
+        await cache.set("answer", key, suggestion.id, settings.answer_cache_ttl_s)
+    _log(suggestion, cached=False, total_ms=_ms(started))
     return suggestion
+
+
+def _ms(started: float) -> int:
+    return round((time.perf_counter() - started) * 1000)
+
+
+def _log(suggestion: Suggestion, *, cached: bool, total_ms: int) -> None:
+    """One log line per Ask AI with the numbers worth tracking: tokens, cost, time per stage."""
+    logger.info(
+        "Ask AI",
+        extra={
+            "ticket": suggestion.ticket_number,
+            "suggestion_id": suggestion.id,
+            "mode": suggestion.mode.value,
+            "cached": cached,
+            "model": suggestion.model,
+            "input_tokens": 0 if cached else suggestion.usage.input_tokens,
+            "output_tokens": 0 if cached else suggestion.usage.output_tokens,
+            "cost_usd": 0 if cached else suggestion.usage.cost_usd,
+            "search_ms": suggestion.timings.search_ms,
+            "llm_ms": 0 if cached else suggestion.timings.llm_ms,
+            "total_ms": total_ms,
+            "llm_calls": 0 if cached else suggestion.llm_calls,
+            "tool_calls": len(suggestion.tool_calls),
+            "best_cosine": suggestion.best_cosine,
+        },
+    )

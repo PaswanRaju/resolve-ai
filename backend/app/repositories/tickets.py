@@ -20,7 +20,6 @@ from app.models.ticket import (
     TicketCreate,
     TicketUpdate,
     WorkNote,
-    WorkNoteCreate,
 )
 
 NUMBER_OFFSET = 10000  # first ticket is INC0010001, like a fresh ServiceNow instance
@@ -47,6 +46,8 @@ class TicketRepository:
     async def ensure_indexes(self) -> None:
         await self.tickets.create_index("number", unique=True)
         await self.tickets.create_index([("status", ASCENDING), ("created_at", DESCENDING)])
+        # A requester's "my tickets" list.
+        await self.tickets.create_index([("caller", ASCENDING), ("created_at", DESCENDING)])
 
     async def _reserve_numbers(self, count: int) -> list[str]:
         """Reserve `count` consecutive ticket numbers with one atomic $inc.
@@ -148,10 +149,13 @@ class TicketRepository:
         status: Status | None = None,
         priority: Priority | None = None,
         q: str | None = None,
+        caller: str | None = None,
         limit: int = 20,
         skip: int = 0,
     ) -> tuple[list[Ticket], int]:
         query: dict[str, Any] = {}
+        if caller:
+            query["caller"] = caller
         if status:
             query["status"] = status
         if priority:
@@ -181,8 +185,7 @@ class TicketRepository:
         )
         return Ticket(**doc) if doc else None
 
-    async def add_work_note(self, number: str, note: WorkNoteCreate) -> Ticket | None:
-        work_note = WorkNote(**note.model_dump())
+    async def add_work_note(self, number: str, work_note: WorkNote) -> Ticket | None:
         doc = await self.tickets.find_one_and_update(
             {"number": number},
             {
@@ -194,7 +197,7 @@ class TicketRepository:
         )
         return Ticket(**doc) if doc else None
 
-    async def resolve(self, number: str, req: ResolveRequest) -> Ticket | None:
+    async def resolve(self, number: str, req: ResolveRequest, resolved_by: str) -> Ticket | None:
         now = datetime.now(UTC)
         doc = await self.tickets.find_one_and_update(
             {"number": number},
@@ -202,7 +205,7 @@ class TicketRepository:
                 "$set": {
                     "status": Status.RESOLVED,
                     "resolution_notes": req.resolution_notes,
-                    "resolved_by": req.resolved_by,
+                    "resolved_by": resolved_by,
                     "resolved_at": now,
                     "updated_at": now,
                 }

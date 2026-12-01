@@ -1,4 +1,4 @@
-# Local development stack: frontend, backend, MongoDB and Redis.
+# Local development stack: frontend, backend, background worker, MongoDB and Redis.
 # Run with: docker compose up --build
 services:
   frontend:
@@ -35,6 +35,23 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+
+  # Background jobs (embedding tickets) from the Redis stream. Same image as the backend,
+  # different command. Scale it with: docker compose up --scale worker=3
+  worker:
+    build: ./backend
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONGO_URI: mongodb://mongo:27017/?directConnection=true
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   mongo:
     # Atlas Local image: MongoDB with Atlas Vector Search, so RAG works offline.

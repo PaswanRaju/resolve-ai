@@ -7,8 +7,14 @@ from fastapi import HTTPException, Request, status
 
 from app.ai.embeddings import Embedder
 from app.ai.llm import LLM
+from app.cache import Cache
+from app.config import get_settings
+from app.ratelimit import CostBreaker, RateLimiter
 from app.repositories.suggestions import SuggestionRepository
 from app.repositories.tickets import TicketRepository
+from app.repositories.users import UserRepository
+from app.worker.jobs import JobContext, JobRunner
+from app.worker.queue import JobQueue
 
 
 def get_ticket_repo(request: Request) -> TicketRepository:
@@ -38,3 +44,29 @@ def get_embedder(request: Request) -> Embedder:
 def get_optional_embedder(request: Request) -> Embedder | None:
     """For routes that should still work without embeddings (creating a ticket)."""
     return getattr(request.app.state, "embedder", None)
+
+
+def get_user_repo(request: Request) -> UserRepository:
+    return UserRepository(request.app.state.connections.db)
+
+
+def get_cache(request: Request) -> Cache:
+    return Cache(request.app.state.connections.redis)
+
+
+def get_rate_limiter(request: Request) -> RateLimiter:
+    return request.app.state.rate_limiter
+
+
+def get_cost_breaker(request: Request) -> CostBreaker:
+    return CostBreaker(request.app.state.connections.redis, get_settings().daily_ai_budget_usd)
+
+
+def get_jobs(request: Request) -> JobRunner:
+    conns = request.app.state.connections
+    ctx = JobContext(
+        TicketRepository(conns.db),
+        getattr(request.app.state, "embedder", None),
+        Cache(conns.redis),
+    )
+    return JobRunner(get_settings().background_jobs, JobQueue(conns.redis), ctx)

@@ -100,6 +100,23 @@ class Timings(BaseModel):
     total_ms: int
 
 
+class Rating(StrEnum):
+    UP = "up"
+    DOWN = "down"
+
+
+class FeedbackRequest(BaseModel):
+    """👍 / 👎 and "this fixed it". Sending again replaces the earlier feedback."""
+
+    rating: Rating | None = None
+    fixed_it: bool = False
+
+
+class Feedback(FeedbackRequest):
+    by: str
+    at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
 class Suggestion(BaseModel):
     """One Ask AI answer, as stored in the ai_suggestions collection and returned by the API."""
 
@@ -119,6 +136,10 @@ class Suggestion(BaseModel):
     tool_calls: list[ToolCallLog] = Field(default_factory=list)
     llm_calls: int = 1
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    # True when this answer came from the Redis answer cache instead of a new model call.
+    # Never stored as true: the stored record is the original answer.
+    cached: bool = False
+    feedback: Feedback | None = None  # the latest 👍 / 👎 on this answer
 
 
 class SuggestionList(BaseModel):

@@ -33,6 +33,7 @@ from app.dependencies import get_llm
 from app.main import app
 from app.models.search import SearchHit, SearchMode
 from app.models.ticket import Status, Ticket, WorkNote
+from tests.conftest import flush_redis
 
 # ------------------------------------------------------------------ helpers
 
@@ -345,6 +346,9 @@ def ask_client(search_client, monkeypatch):
     # FakeEmbedder (word hashing) gives lower cosines than a real model: the open VPN tickets
     # score about 0.65 against the resolved VPN tickets, the badge reader ticket under 0.3.
     monkeypatch.setattr(get_settings(), "ask_min_similarity", 0.5)
+    # Each test starts with no cached answers or used-up limits (and the same search results,
+    # which don't depend on Redis).
+    flush_redis()
 
     def use(llm):
         app.dependency_overrides[get_llm] = lambda: llm

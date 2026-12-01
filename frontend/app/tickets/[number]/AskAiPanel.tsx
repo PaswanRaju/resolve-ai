@@ -5,9 +5,11 @@
 // It calls our own route (/api/tickets/.../ask), which streams the backend's progress events
 // through, so the backend address stays private.
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useRef, useState, useTransition } from "react";
 
-import type { AskMode, Source, Suggestion } from "@/lib/api";
+import type { AskMode, Rating, Source, Suggestion } from "@/lib/api";
+
+import { sendFeedback } from "../actions";
 
 type Props = { number: string; initial: Suggestion | null };
 
@@ -45,7 +47,9 @@ export function AskAiPanel({ number, initial }: Props) {
   const [mode, setMode] = useState<AskMode>(initial?.mode ?? "pipeline");
   const abort = useRef<AbortController | null>(null);
 
+  // "Ask again" (when an answer is showing) skips the answer cache and asks the model anew.
   async function ask() {
+    const fresh = suggestion !== null;
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
@@ -54,7 +58,8 @@ export function AskAiPanel({ number, initial }: Props) {
     setProgress([]);
     setPending(true);
     try {
-      const res = await fetch(`/api/tickets/${number}/ask?mode=${mode}`, {
+      const query = `mode=${mode}${fresh ? "&fresh=true" : ""}`;
+      const res = await fetch(`/api/tickets/${number}/ask?${query}`, {
         method: "POST",
         signal: controller.signal,
       });
@@ -137,13 +142,25 @@ export function AskAiPanel({ number, initial }: Props) {
       )}
       {error && <p className="error">Ask AI failed: {error}</p>}
       {suggestion && !pending && (
-        <Answer s={suggestion} copied={copied} onCopy={() => copyToWorkNote(suggestion)} />
+        <Answer
+          s={suggestion}
+          copied={copied}
+          onCopy={() => copyToWorkNote(suggestion)}
+          onFeedback={setSuggestion}
+        />
       )}
     </section>
   );
 }
 
-function Answer({ s, copied, onCopy }: { s: Suggestion; copied: boolean; onCopy: () => void }) {
+type AnswerProps = {
+  s: Suggestion;
+  copied: boolean;
+  onCopy: () => void;
+  onFeedback: (s: Suggestion) => void;
+};
+
+function Answer({ s, copied, onCopy, onFeedback }: AnswerProps) {
   const sources = new Map(s.sources.map((src) => [src.number, src]));
   const { answer } = s;
   return (
@@ -156,7 +173,12 @@ function Answer({ s, copied, onCopy }: { s: Suggestion; copied: boolean; onCopy:
       )}
       <p>
         <strong>{answer.summary}</strong>{" "}
-        <span className={`pill conf-${answer.confidence}`}>{answer.confidence} confidence</span>
+        <span className={`pill conf-${answer.confidence}`}>{answer.confidence} confidence</span>{" "}
+        {s.cached && (
+          <span className="pill cached" title="Nothing it depends on has changed since">
+            cached answer
+          </span>
+        )}
       </p>
       <ol className="steps">
         {answer.steps.map((step, i) => (
@@ -179,10 +201,9 @@ function Answer({ s, copied, onCopy }: { s: Suggestion; copied: boolean; onCopy:
         <button type="button" onClick={onCopy}>
           Copy to work note
         </button>
-        {copied && (
-          <span className="muted small">Copied below. Review it, then add your name.</span>
-        )}
+        {copied && <span className="muted small">Copied below. Review it, then add it.</span>}
       </div>
+      <FeedbackButtons s={s} onChange={onFeedback} />
       <details className="small">
         <summary>
           Based on {s.sources.length} past ticket{s.sources.length === 1 ? "" : "s"}
@@ -214,6 +235,57 @@ function Answer({ s, copied, onCopy }: { s: Suggestion; copied: boolean; onCopy:
         {s.usage.output_tokens.toLocaleString()} out tokens · ${s.usage.cost_usd.toFixed(4)} ·{" "}
         {(s.timings.total_ms / 1000).toFixed(1)} s (search {s.timings.search_ms} ms)
       </p>
+    </div>
+  );
+}
+
+// 👍 / 👎 and "This fixed it". Saved on the answer, and counted on the admin page.
+function FeedbackButtons({ s, onChange }: { s: Suggestion; onChange: (s: Suggestion) => void }) {
+  const [saving, startSaving] = useTransition();
+  const [failed, setFailed] = useState(false);
+  const rating = s.feedback?.rating ?? null;
+  const fixed = s.feedback?.fixed_it ?? false;
+
+  function save(next: { rating: Rating | null; fixed_it: boolean }) {
+    setFailed(false);
+    startSaving(async () => {
+      try {
+        const updated = await sendFeedback(s.id, next);
+        onChange({ ...updated, cached: s.cached });
+      } catch {
+        setFailed(true);
+      }
+    });
+  }
+
+  return (
+    <div className="feedback small" aria-busy={saving}>
+      <span className="muted">Was this helpful?</span>
+      <button
+        type="button"
+        aria-pressed={rating === "up"}
+        disabled={saving}
+        onClick={() => save({ rating: rating === "up" ? null : "up", fixed_it: fixed })}
+      >
+        👍
+      </button>
+      <button
+        type="button"
+        aria-pressed={rating === "down"}
+        disabled={saving}
+        onClick={() => save({ rating: rating === "down" ? null : "down", fixed_it: fixed })}
+      >
+        👎
+      </button>
+      <button
+        type="button"
+        aria-pressed={fixed}
+        disabled={saving}
+        onClick={() => save({ rating, fixed_it: !fixed })}
+      >
+        This fixed it
+      </button>
+      {failed && <span className="error">Couldn&apos;t save that, try again.</span>}
     </div>
   );
 }

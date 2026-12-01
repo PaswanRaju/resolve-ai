@@ -14,6 +14,8 @@ import {
   type Ticket,
 } from "@/lib/api";
 
+import { getSession, isStaff } from "@/lib/session";
+
 import { SearchHits } from "../../components/SearchHits";
 import { addWorkNote, resolveTicket, updateTicket } from "../actions";
 import { AskAiPanel } from "./AskAiPanel";
@@ -52,13 +54,16 @@ async function loadLatestSuggestion(number: string): Promise<Suggestion | null> 
 
 export default async function TicketPage({ params }: Props) {
   const { number } = await params;
+  // Requesters see their ticket and its progress; working it is for engineers. (The backend
+  // refuses those calls for requesters anyway; this just doesn't offer them.)
+  const staff = isStaff(await getSession());
   // All three requests run at the same time.
   const [t, similar, latest] = await Promise.all([
     loadTicket(number),
-    loadSimilar(number),
-    loadLatestSuggestion(number),
+    staff ? loadSimilar(number) : null,
+    staff ? loadLatestSuggestion(number) : null,
   ]);
-  const closed = t.status === "closed";
+  const readOnly = t.status === "closed" || !staff; // requesters only look
   const resolved = t.status === "resolved";
 
   // .bind pre-fills the ticket number, so each form only sends its own fields.
@@ -100,20 +105,22 @@ export default async function TicketPage({ params }: Props) {
         </section>
       )}
 
-      {!closed && !resolved && <AskAiPanel number={t.number} initial={latest} />}
+      {!readOnly && !resolved && <AskAiPanel number={t.number} initial={latest} />}
 
-      <section className="card">
-        <h2>Similar resolved tickets</h2>
-        {similar === null ? (
-          <p className="muted">Similar-ticket search is unavailable right now.</p>
-        ) : similar.hits.length === 0 ? (
-          <p className="muted">No similar resolved tickets yet.</p>
-        ) : (
-          <SearchHits hits={similar.hits} />
-        )}
-      </section>
+      {staff && (
+        <section className="card">
+          <h2>Similar resolved tickets</h2>
+          {similar === null ? (
+            <p className="muted">Similar-ticket search is unavailable right now.</p>
+          ) : similar.hits.length === 0 ? (
+            <p className="muted">No similar resolved tickets yet.</p>
+          ) : (
+            <SearchHits hits={similar.hits} />
+          )}
+        </section>
+      )}
 
-      {!closed && (
+      {!readOnly && (
         <section className="card">
           <h2>Update</h2>
           {/* key: remount the form after each change so the fields show the saved values. */}
@@ -162,7 +169,7 @@ export default async function TicketPage({ params }: Props) {
             </li>
           ))}
         </ol>
-        {!closed && (
+        {!readOnly && (
           <form action={note} className="form">
             <textarea
               id="work-note-body"
@@ -171,15 +178,12 @@ export default async function TicketPage({ params }: Props) {
               rows={3}
               placeholder="What did you check or try?"
             />
-            <div className="row">
-              <input name="author" required placeholder="Your name" aria-label="Your name" />
-              <button type="submit">Add work note</button>
-            </div>
+            <button type="submit">Add work note</button>
           </form>
         )}
       </section>
 
-      {!closed && !resolved && (
+      {!readOnly && !resolved && (
         <section className="card">
           <h2>Resolve</h2>
           <form action={resolve} className="form">
@@ -190,10 +194,7 @@ export default async function TicketPage({ params }: Props) {
               rows={3}
               placeholder="What fixed it? This is what the AI agent will learn from."
             />
-            <div className="row">
-              <input name="resolved_by" required placeholder="Your name" aria-label="Your name" />
-              <button type="submit">Resolve ticket</button>
-            </div>
+            <button type="submit">Resolve ticket</button>
           </form>
         </section>
       )}

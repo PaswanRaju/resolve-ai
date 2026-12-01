@@ -55,6 +55,42 @@ class Settings(BaseSettings):
     # Tests switch this off and create them once per module, because building them takes seconds.
     create_search_indexes: bool = True
 
+    # ---- Step 6: logins, caching, rate limits, background worker
+
+    # Signs login tokens (JWTs). Anyone who knows it can make a valid token, so in production it
+    # comes from a secret store. Empty: a random one per start (logins then end on restart).
+    jwt_secret: str = ""
+    jwt_ttl_minutes: int = 8 * 60
+    # Demo accounts, created at startup. An empty password means that account isn't created.
+    # Passwords live only in .env, never in the repo.
+    demo_requester_password: str = ""
+    demo_engineer_password: str = ""
+    demo_admin_password: str = ""
+    # One-click "Log in as demo ..." buttons (POST /auth/demo/{role}), for recruiters trying
+    # the public demo. Only works for accounts that exist.
+    demo_login_enabled: bool = True
+
+    # Ask AI limits per user, and a daily budget for the whole app (estimated model cost).
+    ask_per_minute: int = 10
+    ask_per_day: int = 100
+    daily_ai_budget_usd: float = 1.0
+
+    # How long Redis keeps cached results.
+    embedding_cache_ttl_s: int = 30 * 24 * 3600
+    answer_cache_ttl_s: int = 24 * 3600
+    search_cache_ttl_s: int = 5 * 60
+
+    # Background jobs (Redis Streams). After this many failed tries a job goes to the
+    # dead-letter stream; a job unacknowledged for job_retry_after_ms is retried.
+    # "redis": the worker container runs background jobs. "inline": the backend runs them itself
+    # after the response (tests, or running the backend without a worker).
+    background_jobs: str = "redis"
+    job_max_attempts: int = 3
+    job_retry_after_ms: int = 30_000
+
+    # JSON logs (one object per line, easy to search in CloudWatch). False: plain text.
+    log_json: bool = True
+
 
 @lru_cache
 def get_settings() -> Settings:
