@@ -179,6 +179,7 @@ def search_client():
 
         # The search process indexes new data a moment after it's written.
         def synced() -> bool:
+            flush_redis()  # each check must really search, not read the search cache
             vec = client.post("/search", json={"q": "VPN drops", "k": 10, "mode": "vector"})
             kw = client.post("/search", json={"q": "0x80070005", "mode": "keyword"})
             return len(vec.json()["hits"]) == len(RESOLVED) and len(kw.json()["hits"]) == 1

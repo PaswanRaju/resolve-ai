@@ -125,6 +125,7 @@ def test_a_crashed_workers_job_is_picked_up_by_another() -> None:
 
 
 def test_resolving_queues_an_embed_job_that_the_worker_runs(client, new_ticket, monkeypatch):
+    from app.ai.embeddings import FakeEmbedder
     from app.repositories.tickets import TicketRepository
     from app.worker.jobs import JobContext, handlers
     from app.worker.queue import STREAM as JOBS
@@ -140,7 +141,6 @@ def test_resolving_queues_an_embed_job_that_the_worker_runs(client, new_ticket, 
         from pymongo import AsyncMongoClient
         from redis.asyncio import Redis
 
-        from app.ai.embeddings import FakeEmbedder
         from app.cache import Cache
 
         settings = get_settings()
@@ -162,5 +162,5 @@ def test_resolving_queues_an_embed_job_that_the_worker_runs(client, new_ticket, 
 
     kinds, problem, generation = asyncio.run(go())
     assert kinds == [(b"embed_ticket", False), (b"embed_ticket", True)]
-    assert problem["embedding_model"] == "fake" and len(problem["embedding"]) > 0
+    assert problem["embedding_model"] == FakeEmbedder().model_id and problem["embedding"]
     assert generation == 1  # cached searches are dropped: the new fix shows up straight away
