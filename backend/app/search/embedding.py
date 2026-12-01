@@ -1,8 +1,9 @@
 """Keeping ticket embeddings up to date.
 
-embed_ticket: one ticket, run as a FastAPI background task after a ticket is created or its
-              problem text changes, so the request returns right away. (Step 6 moves this to a
-              Redis-backed worker, so a crash between the response and the task loses nothing.)
+embed_one:    one ticket. Raises on failure, so the background worker can retry it
+              (app/worker/jobs.py runs it after a ticket is created, changed or resolved).
+embed_ticket: the same, but logs instead of raising. Used as an in-process FastAPI background
+              task when the Redis job queue isn't available.
 embed_missing: every ticket without an embedding from the current model. Used by the backfill
                script after seeding, and after switching embedding models.
 """
@@ -18,13 +19,19 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 256
 
 
+async def embed_one(repo: TicketRepository, embedder: Embedder, number: str) -> bool:
+    """Embed one ticket's problem text. Returns False if the ticket doesn't exist."""
+    ticket = await repo.get_problem(number)
+    if ticket is None:
+        return False
+    [vector] = await embedder.embed([problem_text(ticket)])
+    await repo.set_embedding(number, vector, embedder.model_id)
+    return True
+
+
 async def embed_ticket(repo: TicketRepository, embedder: Embedder, number: str) -> None:
     try:
-        ticket = await repo.get_problem(number)
-        if ticket is None:
-            return
-        [vector] = await embedder.embed([problem_text(ticket)])
-        await repo.set_embedding(number, vector, embedder.model_id)
+        await embed_one(repo, embedder, number)
     except Exception:  # a failed embedding must never break the ticket workflow
         logger.exception("Could not embed ticket %s; run scripts.reembed to retry", number)
 

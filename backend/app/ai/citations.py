@@ -22,11 +22,19 @@ UNVERIFIED = "[unverified ticket]"
 
 
 def check_citations(
-    answer: AIAnswer, retrieved: set[str], own_number: str | None = None
+    answer: AIAnswer,
+    retrieved: set[str],
+    own_number: str | None = None,
+    mentionable: set[str] | None = None,
 ) -> tuple[AIAnswer, list[str]]:
-    """Return the cleaned answer and the invented numbers that were removed (in order, once)."""
+    """Return the cleaned answer and the invented numbers that were removed (in order, once).
+
+    retrieved:   resolved tickets the model was shown; only these can be cited.
+    mentionable: other tickets the model was shown (for example this week's open tickets from
+                 list_recent_incidents). They may be named in the text but not cited as a fix.
+    """
     removed: list[str] = []
-    allowed_in_text = retrieved | ({own_number} if own_number else set())
+    allowed_in_text = retrieved | (mentionable or set()) | ({own_number} if own_number else set())
 
     def note(number: str) -> None:
         if number not in removed:

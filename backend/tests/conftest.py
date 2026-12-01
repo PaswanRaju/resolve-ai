@@ -1,7 +1,11 @@
 """Shared test setup.
 
-Ticket tests run against a real MongoDB (started by docker compose locally, and as a
-service container in CI). Each test gets an empty test database.
+Ticket tests run against a real MongoDB and Redis (started by docker compose locally, and as
+service containers in CI). Each test gets an empty test database and an empty Redis database
+(number 15, so tests never touch the app's data in database 0).
+
+The `client` fixture is logged in as the demo engineer. `auth_headers(client, "requester")`
+gives the headers for another role.
 """
 
 import os
@@ -13,10 +17,24 @@ os.environ.setdefault("EMBEDDING_PROVIDER", "fake")  # no model download in test
 # tests build them, once per module (see test_search.py).
 os.environ.setdefault("CREATE_SEARCH_INDEXES", "false")
 os.environ.setdefault("LLM_PROVIDER", "fake")  # never call a real model in tests
+os.environ.setdefault("REDIS_URL", "redis://localhost:6379/15")
+os.environ.setdefault("JWT_SECRET", "test-secret-not-for-production-0123456789")
+os.environ.setdefault("DEMO_REQUESTER_PASSWORD", "requester-test-pw")
+os.environ.setdefault("DEMO_ENGINEER_PASSWORD", "engineer-test-pw")
+os.environ.setdefault("DEMO_ADMIN_PASSWORD", "admin-test-pw")
+# Run background jobs in the backend process, so tests don't need a worker. The worker itself
+# is tested in test_worker.py.
+os.environ.setdefault("BACKGROUND_JOBS", "inline")
+# Generous limits, so only the tests about limits hit them (they lower these themselves).
+os.environ.setdefault("ASK_PER_MINUTE", "1000")
+os.environ.setdefault("ASK_PER_DAY", "10000")
+os.environ.setdefault("DAILY_AI_BUDGET_USD", "1000")
+os.environ.setdefault("LOG_JSON", "false")
 
 import time
 
 import pytest
+import redis
 from fastapi.testclient import TestClient
 from pymongo import MongoClient
 from pymongo.operations import SearchIndexModel
@@ -32,12 +50,26 @@ from app.search.indexes import (
 )
 
 
+def flush_redis() -> None:
+    with redis.Redis.from_url(get_settings().redis_url) as r:
+        r.flushdb()
+
+
+def auth_headers(client: TestClient, role: str) -> dict[str, str]:
+    """Log in as the demo user with this role and return the Authorization header."""
+    res = client.post(f"/auth/demo/{role}")
+    assert res.status_code == 200, res.text
+    return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+
 @pytest.fixture
 def client():
     settings = get_settings()
     sync = MongoClient(settings.mongo_uri, serverSelectionTimeoutMS=2000)
     sync.drop_database(settings.mongo_db)
+    flush_redis()
     with TestClient(app) as c:
+        c.headers.update(auth_headers(c, "engineer"))
         yield c
     sync.drop_database(settings.mongo_db)
     sync.close()
@@ -125,15 +157,15 @@ def search_client():
         timeout=180,
     )
 
+    flush_redis()
     with TestClient(app) as client:
+        client.headers.update(auth_headers(client, "engineer"))
         numbers = {}
         for short, description, category, fix in RESOLVED:
             body = {"short_description": short, "description": description}
             body |= {"category": category, "caller": "test"}
             number = client.post("/tickets", json=body).json()["number"]
-            res = client.post(
-                f"/tickets/{number}/resolve", json={"resolution_notes": fix, "resolved_by": "it"}
-            )
+            res = client.post(f"/tickets/{number}/resolve", json={"resolution_notes": fix})
             assert res.status_code == 200
             numbers[short] = number
         for short in ("VPN disconnects on my home network", "VPN dropping at home again"):
@@ -147,6 +179,7 @@ def search_client():
 
         # The search process indexes new data a moment after it's written.
         def synced() -> bool:
+            flush_redis()  # each check must really search, not read the search cache
             vec = client.post("/search", json={"q": "VPN drops", "k": 10, "mode": "vector"})
             kw = client.post("/search", json={"q": "0x80070005", "mode": "keyword"})
             return len(vec.json()["hits"]) == len(RESOLVED) and len(kw.json()["hits"]) == 1

@@ -2,6 +2,10 @@
 // (server components and server actions), so BACKEND_URL never reaches the browser.
 import "server-only";
 
+import { redirect } from "next/navigation";
+
+import { getToken } from "./session";
+
 export type Priority = "1-critical" | "2-high" | "3-moderate" | "4-low";
 export type Status = "new" | "in_progress" | "on_hold" | "resolved" | "closed";
 
@@ -63,8 +67,17 @@ export type Source = {
   short_description: string;
   status: Status;
   cosine: number | null;
-  rrf_score: number;
+  rrf_score: number | null;
   cited: boolean;
+  via: "search" | "search_tickets" | "get_ticket";
+};
+export type AskMode = "pipeline" | "agent";
+export type ToolCallLog = {
+  name: string;
+  arguments: Record<string, unknown>;
+  result_count: number | null;
+  is_error: boolean;
+  ms: number;
 };
 export type Suggestion = {
   id: string;
@@ -79,7 +92,57 @@ export type Suggestion = {
   prompt_version: string;
   usage: { input_tokens: number; output_tokens: number; cost_usd: number };
   timings: { search_ms: number; llm_ms: number; total_ms: number };
+  mode: AskMode;
+  tool_calls: ToolCallLog[];
+  llm_calls: number;
   created_at: string;
+  cached: boolean;
+  feedback: Feedback | null;
+};
+export type Rating = "up" | "down";
+export type Feedback = { rating: Rating | null; fixed_it: boolean; by: string; at: string };
+
+export type User = {
+  username: string;
+  display_name: string;
+  role: "requester" | "engineer" | "admin";
+};
+export type Token = { access_token: string; token_type: string; expires_in: number; user: User };
+
+// GET /admin/stats
+export type AdminStats = {
+  feedback: {
+    answers: number;
+    with_feedback: number;
+    up: number;
+    down: number;
+    fixed_it: number;
+    helpful_rate: number | null;
+  };
+  most_cited: {
+    number: string;
+    short_description: string;
+    cited: number;
+    up: number;
+    down: number;
+  }[];
+  per_day: {
+    day: string;
+    answers: number;
+    cost_usd: number;
+    input_tokens: number;
+    output_tokens: number;
+    avg_total_ms: number;
+  }[];
+  budget?: { spent_today_usd: number; daily_budget_usd: number };
+  cache?: Record<string, number>;
+  jobs?: {
+    queued_total: number;
+    pending: number | null;
+    dead_letters: number;
+    recent_dead_letters: Record<string, string>[];
+  };
+  redis_error?: string;
 };
 export type SuggestionList = { items: Suggestion[] };
 
@@ -95,14 +158,23 @@ export class ApiError extends Error {
   }
 }
 
-const BASE = process.env.BACKEND_URL ?? "http://localhost:8000";
+export const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:8000";
+const BASE = BACKEND_URL;
+
+// The logged-in user's token as an Authorization header (empty when logged out).
+export async function authHeader(): Promise<Record<string, string>> {
+  const token = await getToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
+    headers: { "Content-Type": "application/json", ...(await authHeader()), ...init?.headers },
     cache: "no-store",
   });
+  // Not logged in, or the 8-hour login ran out: back to the login page.
+  if (res.status === 401 && !path.startsWith("/auth/")) redirect("/login?expired=1");
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     const detail = typeof body.detail === "string" ? body.detail : res.statusText;
