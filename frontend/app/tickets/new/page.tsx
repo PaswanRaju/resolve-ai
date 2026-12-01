@@ -1,10 +1,12 @@
 import Link from "next/link";
 
 import { label, PRIORITIES } from "@/lib/api";
+import { getSession, isStaff } from "@/lib/session";
 
 import { createTicket } from "../actions";
 
-export default function NewTicketPage() {
+export default async function NewTicketPage() {
+  const staff = isStaff(await getSession());
   return (
     <main className="container">
       <p>
@@ -36,10 +38,13 @@ export default function NewTicketPage() {
             </select>
           </label>
         </div>
-        <label>
-          Caller
-          <input name="caller" required placeholder="Who is reporting this?" />
-        </label>
+        {/* Engineers can log a ticket for someone else; requesters are always the caller. */}
+        {staff && (
+          <label>
+            Caller
+            <input name="caller" required placeholder="Who is reporting this?" />
+          </label>
+        )}
         <button type="submit">Create ticket</button>
       </form>
     </main>
