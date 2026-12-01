@@ -5,7 +5,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
-import { api, type Ticket } from "@/lib/api";
+import { api, ApiError, type Suggestion, type Ticket } from "@/lib/api";
 
 function text(form: FormData, key: string): string {
   return String(form.get(key) ?? "").trim();
@@ -54,4 +54,18 @@ export async function resolveTicket(number: string, form: FormData) {
     }),
   });
   revalidatePath(`/tickets/${number}`);
+}
+
+export type AskResult = { ok: true; suggestion: Suggestion } | { ok: false; error: string };
+
+// Ask AI returns data instead of refreshing the page, so the panel can show it straight away.
+// Errors come back as a value: a thrown error in a server action would show the error page.
+export async function askAi(number: string): Promise<AskResult> {
+  try {
+    const suggestion = await api<Suggestion>(`/tickets/${number}/ask`, { method: "POST" });
+    return { ok: true, suggestion };
+  } catch (err) {
+    const error = err instanceof ApiError ? err.message : "Could not reach the backend.";
+    return { ok: false, error };
+  }
 }

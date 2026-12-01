@@ -41,12 +41,47 @@ export type SearchHit = {
   resolution_notes: string | null;
   resolved_at: string | null;
   score: number;
+  cosine: number | null;
   found_by: ("vector" | "keyword")[];
   vector_rank: number | null;
   keyword_rank: number | null;
 };
 
 export type SearchResults = { mode: SearchMode; hits: SearchHit[] };
+
+// Ask AI (step 5). Mirrors backend/app/ai/schemas.py.
+export type Confidence = "high" | "medium" | "low";
+export type AnswerStep = { text: string; citations: string[] };
+export type AIAnswer = {
+  summary: string;
+  steps: AnswerStep[];
+  confidence: Confidence;
+  no_good_match: boolean;
+};
+export type Source = {
+  number: string;
+  short_description: string;
+  status: Status;
+  cosine: number | null;
+  rrf_score: number;
+  cited: boolean;
+};
+export type Suggestion = {
+  id: string;
+  ticket_number: string;
+  answer: AIAnswer;
+  sources: Source[];
+  best_cosine: number | null;
+  weak_match: boolean;
+  removed_citations: string[];
+  warnings: string[];
+  model: string;
+  prompt_version: string;
+  usage: { input_tokens: number; output_tokens: number; cost_usd: number };
+  timings: { search_ms: number; llm_ms: number; total_ms: number };
+  created_at: string;
+};
+export type SuggestionList = { items: Suggestion[] };
 
 export const PRIORITIES: Priority[] = ["1-critical", "2-high", "3-moderate", "4-low"];
 export const STATUSES: Status[] = ["new", "in_progress", "on_hold", "resolved", "closed"];

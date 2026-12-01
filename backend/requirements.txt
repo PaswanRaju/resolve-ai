@@ -7,3 +7,5 @@ httpx==0.28.1
 # embeddings (step 4): local model on CPU via ONNX, and Titan on AWS Bedrock
 fastembed==0.9.1
 boto3==1.44.16
+# Ask AI (step 5): Anthropic's SDK; the [bedrock] extra adds the AWS Bedrock client
+anthropic[bedrock]==2.15.0

@@ -6,11 +6,25 @@ FastAPI calls them per request. In tests they can be overridden with app.depende
 from fastapi import HTTPException, Request, status
 
 from app.ai.embeddings import Embedder
+from app.ai.llm import LLM
+from app.repositories.suggestions import SuggestionRepository
 from app.repositories.tickets import TicketRepository
 
 
 def get_ticket_repo(request: Request) -> TicketRepository:
     return TicketRepository(request.app.state.connections.db)
+
+
+def get_suggestion_repo(request: Request) -> SuggestionRepository:
+    return SuggestionRepository(request.app.state.connections.db)
+
+
+def get_llm(request: Request) -> LLM:
+    """The text-generation model set up at startup. 503 if it couldn't be set up."""
+    llm = getattr(request.app.state, "llm", None)
+    if llm is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "AI model not configured")
+    return llm
 
 
 def get_embedder(request: Request) -> Embedder:
