@@ -73,9 +73,12 @@ resolve-ai/
 ├── frontend/             Next.js app
 │   ├── app/              Pages (App Router): /tickets, /tickets/new, /tickets/[number], /search
 │   └── lib/api.ts        Typed client for the backend (server-side only)
+├── infra/
+│   ├── terraform/        AWS: network, load balancer, ECS Fargate, ECR, IAM, GitHub OIDC
+│   └── scripts/          Secrets, seeding and leftover checks for the deployment
 ├── docker-compose.yml    Local stack: frontend, backend, mongo, redis
 ├── .env.example          Environment variables template
-└── .github/workflows/    CI pipeline
+└── .github/workflows/    CI (tests, evals, Terraform checks) and Deploy (to AWS)
 ```
 
 ## API
@@ -150,7 +153,7 @@ npm run dev
 - [x] **4. Similar-ticket search:** embeddings plus keyword (hybrid) search in Atlas Vector Search
 - [x] **5. Ask AI (v1 pipeline):** "Ask AI" endpoint and UI with cited fixes, citation check, Claude on Bedrock or a local model
 - [x] **5b. Agent loop and streaming:** the model can search again with read-only tools; progress streams to the UI
-- [ ] **6. Production basics:** Redis caching, rate limits, auth, background worker, feedback loop
+- [x] **6. Production basics:** Redis caching, rate limits, auth, background worker, feedback loop
 - [ ] **7. Deploy:** AWS ECS with a GitHub Actions pipeline (test, build and push image, redeploy)
 - [ ] **8. Evaluation and experiment:** measure retrieval and answer quality on the held-out set; compare RAG against a fine-tuned model
 - [ ] **9. ServiceNow (optional):** sync incidents with a ServiceNow developer instance
@@ -239,6 +242,40 @@ After the 4th tool call the next turn has tools switched off, so the loop always
 | `fake` | canned answers, for tests and CI | free |
 
 For Bedrock you need AWS credentials that allow `bedrock:InvokeModel` (in `.env` for local development, an IAM role when deployed) and Claude enabled in your account. If the main model declines to answer (a safety refusal), the request is retried once on `BEDROCK_LLM_FALLBACK_MODEL_ID`.
+
+## Deployment (AWS)
+
+The demo runs on AWS and is deployed by GitHub Actions. It's built to be switched on before a demo and torn down after, so it costs money only while it's up. Full guide: [`infra/README.md`](infra/README.md).
+
+```
+            internet
+               │ HTTP :80
+     ┌─────────▼──────────┐
+     │ Application Load   │   health check: /api/health
+     │ Balancer           │
+     └─────────┬──────────┘
+               │ :3000 (security group: only from the load balancer)
+ ┌─────────────▼───────────────────────────────────────────┐
+ │ ECS Fargate task (ARM, 0.5 vCPU / 2 GB)                 │
+ │  frontend (Next.js) ──localhost:8000──► backend (FastAPI)│──► Claude on Bedrock (IAM task role)
+ │  worker (embeds new tickets)   redis (cache, queue)      │──► MongoDB Atlas (vector search)
+ └─────────────────────────────────────────────────────────┘
+        secrets from SSM Parameter Store · logs to CloudWatch (7 days)
+```
+
+**Pipeline:** CI passes on `main` → the Deploy workflow waits for approval (GitHub `production` environment) → logs in to AWS with OIDC (no stored keys) → builds ARM images tagged with the commit SHA → pushes to ECR → rolls the ECS service onto a new task definition → checks the circuit breaker didn't roll back → smoke-tests the live URL.
+
+**Infrastructure as code:** everything is in Terraform. `make deploy-up` creates it, `make deploy-down` deletes it.
+
+**Least privilege:** the GitHub role can only push to these two image repositories and update this one service, and only from this repository's `production` environment. The app's role can only call the two Claude models it uses. Nothing has long-lived AWS keys.
+
+### Limitations (and what I'd do with a real budget)
+
+- **No NAT gateway.** Tasks have public IPs (locked down by security groups) to save about $32 a month. Production: private subnets with a NAT gateway or VPC endpoints.
+- **MongoDB Atlas accepts connections from any IP** (`0.0.0.0/0`) while the demo is up, because Fargate tasks don't have fixed IPs and the free cluster has no private networking. Protected by TLS and a strong, single-database password. Production: a paid cluster with AWS PrivateLink.
+- **HTTP, not HTTPS.** No domain, so no certificate. Production: a domain with a free ACM certificate on the load balancer, and `cookie_secure = true`.
+- **All four containers in one task** share CPU and scale together, and Redis lives in memory (cache and queued jobs are lost on restart; a backfill re-queues missing embeddings). Production: separate services and ElastiCache.
+- **Terraform state is a local file.** Production: an S3 backend with locking.
 
 ## License
 

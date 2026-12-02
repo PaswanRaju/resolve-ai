@@ -16,6 +16,8 @@ RUN python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-smal
 
 COPY app ./app
 COPY scripts ./scripts
+# The synthetic data generator, for the one-off seeding task in AWS (make deploy-seed).
+COPY seed ./seed
 
 USER appuser
 

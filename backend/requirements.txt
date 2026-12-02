@@ -12,3 +12,6 @@ anthropic[bedrock]==2.15.0
 # logins (step 6): Argon2 password hashing and JSON Web Tokens
 pwdlib[argon2]==0.4.2
 PyJWT==2.15.1
+# seed data tools (step 3); in the image so the deployed seeding task can run (step 7)
+Faker==40.63.0
+PyYAML==6.0.4

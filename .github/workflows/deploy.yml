@@ -1,0 +1,161 @@
+# Continuous deployment to AWS ECS (step 7).
+#
+# Runs after CI passes on main (or by hand from the Actions tab), then:
+#   1. waits for approval: the "production" environment has a required reviewer
+#   2. logs in to AWS with GitHub's OIDC token (no AWS keys stored in GitHub)
+#   3. builds the backend and frontend images for ARM, tagged with the commit SHA, pushes to ECR
+#   4. registers a new task definition revision with those images and rolls the service onto it
+#   5. checks the rollout wasn't rolled back by the circuit breaker
+#   6. smoke-tests the live URL
+#
+# Repository settings it needs (Settings > Secrets and variables > Actions > Variables):
+#   AWS_DEPLOY_ROLE_ARN  from `terraform output github_deploy_role_arn`
+#   DEPLOY_ENABLED       "true" while the stack is up, so merges deploy automatically.
+#                        Anything else: only manual runs deploy (nothing to deploy to when it's down).
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # lets the job ask GitHub for an OIDC token
+
+# Never run two deploys at once; a newer one waits for the running one.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  CLUSTER: resolve-ai
+  SERVICE: resolve-ai
+  TASK_FAMILY: resolve-ai
+
+jobs:
+  deploy:
+    name: Build, push and deploy
+    # Manual runs always; automatic runs only for a green CI on a push to main, while enabled.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       vars.DEPLOY_ENABLED == 'true')
+    runs-on: ubuntu-24.04-arm # native ARM builds, matching the Graviton tasks
+    environment:
+      name: production
+      url: ${{ steps.smoke.outputs.url }}
+    timeout-minutes: 40
+    env:
+      # The commit CI tested (workflow_run) or the commit the manual run was started on.
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+
+      - name: Log in to AWS (OIDC, 1-hour credentials)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Make sure the AWS CLI is installed
+        run: |
+          if ! command -v aws >/dev/null; then
+            curl -sSfL "https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip" -o awscliv2.zip
+            unzip -q awscliv2.zip && sudo ./aws/install
+          fi
+          aws --version
+
+      - name: Check the stack is up
+        run: |
+          status=$(aws ecs describe-clusters --clusters "$CLUSTER" --query 'clusters[0].status' --output text)
+          if [ "$status" != "ACTIVE" ]; then
+            echo "::error::The resolve-ai cluster doesn't exist. Run 'make deploy-up' first."
+            exit 1
+          fi
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push images
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          for app in backend frontend; do
+            repo="$REGISTRY/resolve-ai-$app"
+            docker buildx build "$app" --platform linux/arm64 \
+              --cache-from "type=gha,scope=$app" --cache-to "type=gha,mode=max,scope=$app" \
+              --tag "$repo:$SHA" --tag "$repo:latest" --push
+          done
+          echo "BACKEND_IMAGE=$REGISTRY/resolve-ai-backend:$SHA" >> "$GITHUB_ENV"
+          echo "FRONTEND_IMAGE=$REGISTRY/resolve-ai-frontend:$SHA" >> "$GITHUB_ENV"
+
+      - name: Register a task definition with the new images
+        run: |
+          # Start from the newest revision (Terraform may have changed settings since the last
+          # deploy), swap in the new images, keep only the fields register-task-definition accepts.
+          aws ecs describe-task-definition --task-definition "$TASK_FAMILY" --query taskDefinition > current.json
+          jq --arg be "$BACKEND_IMAGE" --arg fe "$FRONTEND_IMAGE" '
+            .containerDefinitions |= map(
+              if .name == "backend" or .name == "worker" then .image = $be
+              elif .name == "frontend" then .image = $fe
+              else . end)
+            | {family, taskRoleArn, executionRoleArn, networkMode, containerDefinitions, volumes,
+               placementConstraints, requiresCompatibilities, cpu, memory, runtimePlatform}
+            | with_entries(select(.value != null))' current.json > new.json
+          arn=$(aws ecs register-task-definition --cli-input-json file://new.json \
+            --query taskDefinition.taskDefinitionArn --output text)
+          echo "Registered $arn"
+          echo "TASK_DEF_ARN=$arn" >> "$GITHUB_ENV"
+
+      - name: Roll the service onto it
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "$TASK_DEF_ARN" --desired-count 1 --query 'service.serviceName' --output text
+          echo "Waiting for the new task to pass its health checks..."
+          # Polls every 15 s for up to 10 min; re-run once if it's just slow.
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE" || \
+            aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+      - name: Check the rollout wasn't rolled back
+        run: |
+          # "Stable" is also true after the circuit breaker rolled back to the old version,
+          # so check that the version now serving is the one we just registered.
+          read -r primary state < <(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].deployments[?status==`PRIMARY`] | [0].[taskDefinition, rolloutState]' --output text)
+          echo "Serving: $primary ($state)"
+          if [ "$primary" != "$TASK_DEF_ARN" ] || [ "$state" != "COMPLETED" ]; then
+            echo "::error::The new version didn't become healthy and ECS rolled back. Check the logs in CloudWatch (/ecs/resolve-ai)."
+            exit 1
+          fi
+
+      - name: Smoke test the live URL
+        id: smoke
+        run: |
+          dns=$(aws elbv2 describe-load-balancers --names resolve-ai --query 'LoadBalancers[0].DNSName' --output text)
+          url="http://$dns"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          # Whole stack: frontend -> backend -> MongoDB, Redis, search indexes.
+          for i in $(seq 1 30); do
+            code=$(curl -s -o health.json -w '%{http_code}' "$url/api/health?deep=1" || true)
+            [ "$code" = "200" ] && break
+            sleep 10
+          done
+          cat health.json; echo
+          test "$code" = "200"
+          # The login page renders.
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$url/login")" = "200"
+          {
+            echo "### Deployed \`${SHA:0:7}\`"
+            echo
+            echo "Live at $url"
+          } >> "$GITHUB_STEP_SUMMARY"
