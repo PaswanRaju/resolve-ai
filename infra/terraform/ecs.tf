@@ -68,8 +68,8 @@ locals {
     essential = true
     # No disk persistence. Only keys with a TTL (caches, rate limits) may be evicted, so queued
     # jobs in the stream are never thrown away to make room.
-    command     = ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru"]
-    healthCheck = { command = ["CMD", "redis-cli", "ping"], interval = 10, timeout = 3, retries = 5, startPeriod = 5 }
+    command          = ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru"]
+    healthCheck      = { command = ["CMD", "redis-cli", "ping"], interval = 10, timeout = 3, retries = 5, startPeriod = 5 }
     logConfiguration = local.log_config
   }
 
@@ -91,13 +91,13 @@ locals {
   }
 
   worker_container = {
-    name        = "worker"
-    image       = local.backend_image
-    essential   = false # if the worker dies, keep serving pages; ECS restarts it (below)
-    command     = ["python", "-m", "app.worker"]
-    environment = [for k, v in merge(local.backend_env, { CREATE_SEARCH_INDEXES = "false" }) : { name = k, value = v }]
-    secrets     = [{ name = "MONGO_URI", valueFrom = "${local.ssm_arn}/MONGO_URI" }]
-    dependsOn   = [{ containerName = "redis", condition = "HEALTHY" }]
+    name             = "worker"
+    image            = local.backend_image
+    essential        = false # if the worker dies, keep serving pages; ECS restarts it (below)
+    command          = ["python", "-m", "app.worker"]
+    environment      = [for k, v in merge(local.backend_env, { CREATE_SEARCH_INDEXES = "false" }) : { name = k, value = v }]
+    secrets          = [{ name = "MONGO_URI", valueFrom = "${local.ssm_arn}/MONGO_URI" }]
+    dependsOn        = [{ containerName = "redis", condition = "HEALTHY" }]
     restartPolicy    = { enabled = true, restartAttemptPeriod = 60 }
     logConfiguration = local.log_config
   }
