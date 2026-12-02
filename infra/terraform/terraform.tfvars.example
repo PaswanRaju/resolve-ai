@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars (git-ignored) only if you want to change a default.
+# region                 = "us-east-1"
+# github_repo            = "PaswanRaju/resolve-ai"
+# llm_model_id           = "anthropic.claude-haiku-5-5"
+# daily_ai_budget_usd    = 0.50
+# task_cpu               = 512
+# task_memory            = 2048

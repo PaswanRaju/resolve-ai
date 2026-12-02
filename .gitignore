@@ -240,3 +240,12 @@ yarn-error.log*
 
 # Generated seed data (reproducible with `make seed-data`)
 /backend/data/
+
+# Terraform (step 7): provider downloads, state files (keep yours safe on your computer)
+# and local variable files
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
