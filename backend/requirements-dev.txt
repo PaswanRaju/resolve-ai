@@ -1,6 +1,3 @@
 -r requirements.txt
 pytest==8.4.2
 ruff==0.17.6
-# seed data tools (step 3)
-Faker==40.63.0
-PyYAML==6.0.4
